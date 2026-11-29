@@ -175,7 +175,7 @@
         }
 
         .tool-card.is-error .tool-name::after {
-            content: " (讀取失敗)";
+            content: " (Failed to load)";
             font-size: 0.75rem;
             font-weight: 400;
             color: #c0392b;
@@ -208,6 +208,7 @@
             "hash-calculator",
             "image-annotator",
             "stopwatch",
+            "wav-parser",
         ];
 
         // Meta tag convention expected inside each sub-tool's <head>:
@@ -233,7 +234,7 @@
                 version: versionMeta ? versionMeta.getAttribute('content') : '',
                 desc: descMetas.length
                     ? descMetas.map(m => m.getAttribute('content'))
-                    : ['(此工具尚未提供說明 meta 標籤)']
+                    : ['(No description meta tags provided for this tool yet)']
             };
         }
 
@@ -256,7 +257,7 @@
                         <span class="tool-version-slot"></span>
                     </div>
                     <ul class="tool-desc-list">
-                        <li>載入中...</li>
+                        <li>Loading...</li>
                     </ul>
                 </div>
             `;
@@ -305,7 +306,7 @@
                     card.classList.add('is-error');
                     card.querySelector('.tool-name').textContent = dir;
                     card.querySelector('.tool-desc-list').innerHTML =
-                        `<li>無法讀取 ${toolUrl} 的中繼資料</li>`;
+                        `<li>Unable to read metadata from ${toolUrl}</li>`;
                     console.error(`Failed to load metadata for "${dir}":`, err);
                 }
             }));

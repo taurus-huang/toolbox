@@ -1,0 +1,2159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WAV Parser</title>
+  <meta name="tool-name" content="WAV Parser">
+  <meta name="tool-version" content="">
+  <meta name="tool-desc" content="Parses WAV file header fields and maps them to binary data.">
+  <meta name="tool-desc" content="Supports drag-and-drop file uploading.">
+  <meta name="tool-desc" content="Entirely local processing, no data uploaded.">
+  <style>
+    /* ==========================================================================
+       CSS Custom Properties (Developer Dark Theme & Color Palette)
+       ========================================================================== */
+    :root {
+      --bg-app: #0d1117;
+      --bg-panel: #161b22;
+      --bg-header: #1f242c;
+      --bg-hover: #21262d;
+      --bg-active: #2d333b;
+      --border-color: #30363d;
+      --text-primary: #e6edf3;
+      --text-secondary: #8b949e;
+      --text-muted: #6e7681;
+      --accent-blue: #58a6ff;
+      --accent-green: #3fb950;
+      --accent-red: #f85149;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+
+      /* Chunk Semantic Highlight Colors (Background & Border/Text) */
+      --chunk-riff-bg: rgba(88, 166, 255, 0.22);
+      --chunk-riff-border: #58a6ff;
+      --chunk-fmt-bg: rgba(63, 185, 80, 0.22);
+      --chunk-fmt-border: #3fb950;
+      --chunk-data-bg: rgba(210, 153, 34, 0.22);
+      --chunk-data-border: #d29922;
+      --chunk-fact-bg: rgba(163, 113, 247, 0.22);
+      --chunk-fact-border: #a371f7;
+      --chunk-list-bg: rgba(57, 197, 207, 0.22);
+      --chunk-list-border: #39c5cf;
+      --chunk-other-bg: rgba(247, 129, 102, 0.22);
+      --chunk-other-border: #f78166;
+
+      /* Active Selection Highlight */
+      --selected-bg: #f0883e;
+      --selected-text: #0d1117;
+
+      /* Hex Highlight Text Colors */
+      --hl-riff-text: #a5d6ff;
+      --hl-fmt-text: #7ee787;
+      --hl-data-text: #f2cc60;
+      --hl-fact-text: #d2a8ff;
+      --hl-list-text: #76e3ea;
+      --hl-other-text: #ffa198;
+      --row-hover-bg: rgba(255, 255, 255, 0.03);
+      --overlay-bg: rgba(13, 17, 23, 0.88);
+    }
+
+    /* ==========================================================================
+       Light Theme Overrides
+       ========================================================================== */
+    [data-theme="light"] {
+      --bg-app: #f6f8fa;
+      --bg-panel: #ffffff;
+      --bg-header: #eaeef2;
+      --bg-hover: #f3f4f6;
+      --bg-active: #e6ebf1;
+      --border-color: #d0d7de;
+      --text-primary: #1f2328;
+      --text-secondary: #57606a;
+      --text-muted: #6e7781;
+      --accent-blue: #0969da;
+      --accent-green: #1a7f37;
+      --accent-red: #cf222e;
+
+      --chunk-riff-bg: rgba(9, 105, 218, 0.14);
+      --chunk-riff-border: #0969da;
+      --chunk-fmt-bg: rgba(26, 127, 55, 0.14);
+      --chunk-fmt-border: #1a7f37;
+      --chunk-data-bg: rgba(154, 103, 0, 0.15);
+      --chunk-data-border: #9a6700;
+      --chunk-fact-bg: rgba(130, 80, 223, 0.14);
+      --chunk-fact-border: #8250df;
+      --chunk-list-bg: rgba(27, 124, 131, 0.14);
+      --chunk-list-border: #1b7c83;
+      --chunk-other-bg: rgba(188, 76, 0, 0.14);
+      --chunk-other-border: #bc4c00;
+
+      --selected-bg: #d96b1f;
+      --selected-text: #ffffff;
+
+      --hl-riff-text: #0550ae;
+      --hl-fmt-text: #116329;
+      --hl-data-text: #7d4e00;
+      --hl-fact-text: #5a32a3;
+      --hl-list-text: #0e6068;
+      --hl-other-text: #953800;
+      --row-hover-bg: rgba(0, 0, 0, 0.03);
+      --overlay-bg: rgba(246, 248, 250, 0.88);
+    }
+
+    /* ==========================================================================
+       Reset & Base Layout
+       ========================================================================== */
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    /* ==========================================================================
+       App Shell & Top Navigation Bar
+       ========================================================================== */
+    .app-container {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      max-width: 100vw;
+    }
+
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background-color: var(--bg-panel);
+      border-bottom: 1px solid var(--border-color);
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      background: linear-gradient(135deg, #58a6ff, #3fb950);
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #0d1117;
+      font-weight: 800;
+      font-family: var(--font-mono);
+      font-size: 13px;
+    }
+
+    .brand h1 {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand span {
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--bg-header);
+      padding: 2px 8px;
+      border-radius: 12px;
+      border: 1px solid var(--border-color);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-primary);
+      background-color: var(--bg-header);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      user-select: none;
+    }
+
+    .btn:hover {
+      background-color: var(--bg-hover);
+      border-color: #8b949e;
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn-primary {
+      background-color: #238636;
+      border-color: rgba(240, 246, 252, 0.1);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background-color: #2ea043;
+      border-color: rgba(240, 246, 252, 0.2);
+    }
+
+    .btn-sm {
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+
+    .btn-icon {
+      padding: 6px;
+      width: 32px;
+      height: 32px;
+      justify-content: center;
+    }
+
+    /* ==========================================================================
+       Summary Dashboard Strip
+       ========================================================================== */
+    .summary-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 8px;
+      padding: 10px 20px;
+      background-color: var(--bg-app);
+      border-bottom: 1px solid var(--border-color);
+      flex-shrink: 0;
+    }
+
+    .summary-card {
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 6px 10px;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .summary-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+      margin-bottom: 2px;
+    }
+
+    .summary-value {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ==========================================================================
+       Color Legend & Status Bar
+       ========================================================================== */
+    .legend-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 20px;
+      background-color: var(--bg-panel);
+      border-bottom: 1px solid var(--border-color);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .legend-items {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-secondary);
+    }
+
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+    }
+
+    .swatch-riff { background: var(--chunk-riff-bg); border-color: var(--chunk-riff-border); }
+    .swatch-fmt { background: var(--chunk-fmt-bg); border-color: var(--chunk-fmt-border); }
+    .swatch-data { background: var(--chunk-data-bg); border-color: var(--chunk-data-border); }
+    .swatch-fact { background: var(--chunk-fact-bg); border-color: var(--chunk-fact-border); }
+    .swatch-list { background: var(--chunk-list-bg); border-color: var(--chunk-list-border); }
+    .swatch-other { background: var(--chunk-other-bg); border-color: var(--chunk-other-border); }
+    .swatch-selected { background: var(--selected-bg); border-color: #ffffff; }
+
+    .inspector-status {
+      font-family: var(--font-mono);
+      color: var(--accent-blue);
+      font-size: 12px;
+    }
+
+    /* ==========================================================================
+       Main Split Workspace (Responsive 2-Column)
+       ========================================================================== */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .resizer {
+      width: 5px;
+      cursor: col-resize;
+      background-color: var(--border-color);
+      flex-shrink: 0;
+      transition: background-color 0.15s ease;
+      position: relative;
+      z-index: 10;
+    }
+
+    .resizer::after {
+      content: "";
+      position: absolute;
+      inset: 0 -3px;
+    }
+
+    .resizer:hover,
+    .resizer.dragging {
+      background-color: var(--accent-blue);
+    }
+
+    @media (max-width: 960px) {
+      .app-container {
+        height: auto;
+        min-height: 100vh;
+      }
+      .workspace {
+        flex-direction: column;
+        overflow: visible;
+      }
+      .resizer {
+        display: none;
+      }
+      .panel {
+        height: 550px;
+        width: 100% !important;
+      }
+    }
+
+    .panel {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background-color: var(--bg-app);
+    }
+
+    .panel-left {
+      width: 46.5%;
+      min-width: 240px;
+      flex-shrink: 0;
+    }
+
+    .panel-right {
+      flex: 1;
+      min-width: 280px;
+    }
+
+    @media (max-width: 960px) {
+      .panel-left {
+        border-bottom: 1px solid var(--border-color);
+      }
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 16px;
+      background-color: var(--bg-header);
+      border-bottom: 1px solid var(--border-color);
+      flex-shrink: 0;
+    }
+
+    .panel-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      scroll-behavior: smooth;
+    }
+
+    /* ==========================================================================
+       Empty State / Dropzone
+       ========================================================================== */
+    .dropzone-overlay {
+      position: fixed;
+      inset: 0;
+      background: var(--overlay-bg);
+      backdrop-filter: blur(4px);
+      z-index: 1000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .dropzone-overlay.active {
+      display: flex;
+    }
+
+    .dropzone-box {
+      border: 2px dashed var(--accent-blue);
+      border-radius: 12px;
+      padding: 48px 64px;
+      text-align: center;
+      background: var(--bg-panel);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      text-align: center;
+      padding: 32px;
+      border: 2px dashed var(--border-color);
+      border-radius: 10px;
+      background-color: var(--bg-panel);
+      color: var(--text-secondary);
+      transition: border-color 0.2s ease, background-color 0.2s ease;
+    }
+
+    .empty-state:hover {
+      border-color: var(--accent-blue);
+    }
+
+    .empty-state h2 {
+      color: var(--text-primary);
+      font-size: 16px;
+      margin-bottom: 8px;
+    }
+
+    .empty-state p {
+      font-size: 13px;
+      max-width: 380px;
+      margin-bottom: 18px;
+    }
+
+    /* ==========================================================================
+       Tree View Styles (Left Panel)
+       ========================================================================== */
+    .tree-node {
+      margin-bottom: 6px;
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      background-color: var(--bg-panel);
+      overflow: hidden;
+    }
+
+    .tree-node-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      cursor: pointer;
+      user-select: none;
+      transition: background-color 0.12s ease;
+      border-left: 4px solid transparent;
+    }
+
+    .tree-node-header:hover {
+      background-color: var(--bg-hover);
+    }
+
+    .tree-node-header.selected {
+      background-color: rgba(240, 136, 62, 0.2);
+      outline: 1px solid var(--selected-bg);
+    }
+
+    .tree-node-header.type-riff { border-left-color: var(--chunk-riff-border); }
+    .tree-node-header.type-fmt  { border-left-color: var(--chunk-fmt-border); }
+    .tree-node-header.type-data { border-left-color: var(--chunk-data-border); }
+    .tree-node-header.type-fact { border-left-color: var(--chunk-fact-border); }
+    .tree-node-header.type-list { border-left-color: var(--chunk-list-border); }
+    .tree-node-header.type-other { border-left-color: var(--chunk-other-border); }
+
+    .tree-node-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .chevron {
+      display: inline-block;
+      width: 14px;
+      text-align: center;
+      font-size: 11px;
+      color: var(--text-secondary);
+      transition: transform 0.15s ease;
+    }
+
+    .tree-node.collapsed .chevron {
+      transform: rotate(-90deg);
+    }
+
+    .tree-node.collapsed .tree-children {
+      display: none;
+    }
+
+    .chunk-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg-app);
+      border: 1px solid var(--border-color);
+      color: var(--text-secondary);
+    }
+
+    .tree-children {
+      border-top: 1px solid var(--border-color);
+      background-color: var(--bg-app);
+    }
+
+    .field-row {
+      display: grid;
+      grid-template-columns: minmax(130px, 1.1fr) minmax(140px, 1.4fr) auto;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px 6px 24px;
+      border-bottom: 1px solid rgba(48, 54, 61, 0.5);
+      cursor: pointer;
+      transition: background-color 0.12s ease;
+      font-size: 12.5px;
+    }
+
+    .field-row:last-child {
+      border-bottom: none;
+    }
+
+    .field-row:hover {
+      background-color: var(--bg-hover);
+    }
+
+    .field-row.selected {
+      background-color: rgba(240, 136, 62, 0.22);
+      box-shadow: inset 3px 0 0 var(--selected-bg);
+    }
+
+    .field-name {
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .field-value-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .field-value {
+      font-family: var(--font-mono);
+      color: var(--accent-blue);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .copy-btn {
+      opacity: 0;
+      background: var(--bg-header);
+      border: 1px solid var(--border-color);
+      color: var(--text-secondary);
+      border-radius: 4px;
+      padding: 1px 5px;
+      font-size: 10px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: opacity 0.15s ease, color 0.15s ease;
+    }
+
+    .field-row:hover .copy-btn,
+    .field-row.selected .copy-btn {
+      opacity: 1;
+    }
+
+    .copy-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--text-secondary);
+    }
+
+    .field-offset {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    /* ==========================================================================
+       Hex Viewer Styles (Right Panel)
+       ========================================================================== */
+    .hex-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 16px;
+      background-color: var(--bg-panel);
+      border-bottom: 1px solid var(--border-color);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .hex-range-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    select.range-select {
+      background-color: var(--bg-header);
+      color: var(--text-primary);
+      border: 1px solid var(--border-color);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .hex-container {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      overflow-x: auto;
+    }
+
+    .hex-header-row {
+      display: flex;
+      align-items: center;
+      padding: 4px 8px;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-color);
+      margin-bottom: 4px;
+      user-select: none;
+      font-weight: 600;
+      min-width: 620px;
+    }
+
+    .hex-row {
+      display: flex;
+      align-items: center;
+      padding: 1px 8px;
+      border-radius: 3px;
+      min-width: 620px;
+    }
+
+    .hex-row:hover {
+      background-color: var(--row-hover-bg);
+    }
+
+    .hex-offset-col {
+      width: 82px;
+      flex-shrink: 0;
+      color: var(--text-secondary);
+      user-select: none;
+    }
+
+    .hex-bytes-col {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-right: 16px;
+      flex-shrink: 0;
+    }
+
+    .hex-byte-spacer {
+      width: 8px;
+      display: inline-block;
+    }
+
+    .hex-header-col {
+      display: inline-block;
+      width: 20px;
+      text-align: center;
+    }
+
+    .hex-byte {
+      display: inline-block;
+      width: 20px;
+      text-align: center;
+      border-radius: 3px;
+      cursor: pointer;
+      transition: transform 0.08s ease;
+    }
+
+    .hex-byte:hover {
+      outline: 1px solid #ffffff;
+    }
+
+    .hex-ascii-col {
+      display: flex;
+      align-items: center;
+      padding-left: 12px;
+      border-left: 1px solid var(--border-color);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .ascii-char {
+      display: inline-block;
+      width: 9.5px;
+      text-align: center;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+
+    /* Semantic Byte & ASCII Highlight Classes */
+    .hl-riff { background-color: var(--chunk-riff-bg); color: var(--hl-riff-text); }
+    .hl-fmt  { background-color: var(--chunk-fmt-bg);  color: var(--hl-fmt-text); }
+    .hl-data { background-color: var(--chunk-data-bg); color: var(--hl-data-text); }
+    .hl-fact { background-color: var(--chunk-fact-bg); color: var(--hl-fact-text); }
+    .hl-list { background-color: var(--chunk-list-bg); color: var(--hl-list-text); }
+    .hl-other { background-color: var(--chunk-other-bg); color: var(--hl-other-text); }
+
+    /* Active Selected Range Override */
+    .hl-selected {
+      background-color: var(--selected-bg) !important;
+      color: var(--selected-text) !important;
+      font-weight: 700;
+      animation: pulseHighlight 0.45s ease;
+    }
+
+    @keyframes pulseHighlight {
+      0% { transform: scale(1.12); }
+      100% { transform: scale(1); }
+    }
+
+    /* ==========================================================================
+       Toast Notification / Error Banner
+       ========================================================================== */
+    .toast-container {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 2000;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 400px;
+    }
+
+    .toast {
+      padding: 12px 16px;
+      border-radius: 8px;
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border-color);
+      color: var(--text-primary);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      font-size: 13px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      animation: slideIn 0.2s ease;
+    }
+
+    .toast.error {
+      border-left: 4px solid var(--accent-red);
+    }
+
+    .toast.info {
+      border-left: 4px solid var(--accent-blue);
+    }
+
+    .toast.success {
+      border-left: 4px solid var(--accent-green);
+    }
+
+    @keyframes slideIn {
+      from { transform: translateY(12px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Full-Screen Drag & Drop Overlay -->
+  <div id="dropOverlay" class="dropzone-overlay">
+    <div class="dropzone-box">
+      <h2 style="font-size: 20px; margin-bottom: 8px; color: var(--accent-blue);">Drop WAV File to Inspect</h2>
+      <p style="color: var(--text-secondary);">Release your mouse button to parse RIFF/WAVE headers and binary layout</p>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <div class="app-container">
+    <!-- Top Header & Controls -->
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-icon">WAV</div>
+        <h1>WAV Parser</h1>
+      </div>
+      <div class="actions">
+        <input type="file" id="fileInput" accept=".wav,audio/wav,audio/wave,audio/x-wav" style="display: none;">
+        <button id="selectFileBtn" class="btn btn-primary" type="button">
+          Select WAV File
+        </button>
+        <button id="generateSampleBtn" class="btn" type="button">
+          Generate Sample WAV
+        </button>
+        <button id="themeToggleBtn" class="btn btn-icon" type="button" title="Switch to Light Mode" aria-label="Toggle color theme">
+          <svg id="themeIconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+          <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Summary Metadata Strip -->
+    <section class="summary-bar" id="summaryBar">
+      <div class="summary-card">
+        <span class="summary-label">File Name</span>
+        <span class="summary-value" id="sumFileName">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">File Size</span>
+        <span class="summary-value" id="sumFileSize">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Audio Format</span>
+        <span class="summary-value" id="sumFormat">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Channels</span>
+        <span class="summary-value" id="sumChannels">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Sample Rate</span>
+        <span class="summary-value" id="sumSampleRate">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Bit Depth</span>
+        <span class="summary-value" id="sumBitDepth">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Byte Rate</span>
+        <span class="summary-value" id="sumByteRate">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Block Align</span>
+        <span class="summary-value" id="sumBlockAlign">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Duration</span>
+        <span class="summary-value" id="sumDuration">-</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Data Size</span>
+        <span class="summary-value" id="sumDataSize">-</span>
+      </div>
+    </section>
+
+    <!-- Color Legend & Active Hover/Selection Status -->
+    <div class="legend-bar">
+      <div class="legend-items">
+        <span class="legend-item"><i class="swatch swatch-riff"></i>RIFF / WAVE</span>
+        <span class="legend-item"><i class="swatch swatch-fmt"></i>fmt (Format)</span>
+        <span class="legend-item"><i class="swatch swatch-data"></i>data (Audio)</span>
+        <span class="legend-item"><i class="swatch swatch-fact"></i>fact</span>
+        <span class="legend-item"><i class="swatch swatch-list"></i>LIST / INFO</span>
+        <span class="legend-item"><i class="swatch swatch-other"></i>Other Chunk</span>
+        <span class="legend-item"><i class="swatch swatch-selected"></i>Selected Field</span>
+      </div>
+      <div class="inspector-status" id="inspectorStatus">
+        Ready — Drag & drop a .wav file anywhere or generate a sample
+      </div>
+    </div>
+
+    <!-- Main Dual-Pane Workspace -->
+    <main class="workspace" id="workspace">
+      <!-- Left Panel: Hierarchical RIFF/WAVE Chunk Tree -->
+      <section class="panel panel-left" id="leftPanel">
+        <div class="panel-header">
+          <div class="panel-title">Parsed Chunk Structure</div>
+          <div class="panel-controls">
+            <button id="expandAllBtn" class="btn btn-sm" type="button" disabled>Expand All</button>
+            <button id="collapseAllBtn" class="btn btn-sm" type="button" disabled>Collapse All</button>
+          </div>
+        </div>
+        <div class="panel-body" id="treePanelBody">
+          <div class="empty-state" id="emptyState">
+            <h2>No WAV File Loaded</h2>
+            <p>Drag and drop any .wav file anywhere on this window, select a file from your device, or generate a valid synthetic PCM WAV buffer to test immediately.</p>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;">
+              <button class="btn btn-primary" type="button" onclick="document.getElementById('fileInput').click()">Choose .wav File</button>
+              <button class="btn" type="button" onclick="AppController.loadSyntheticSample()">Generate Sample WAV</button>
+            </div>
+          </div>
+          <div id="treeContainer" style="display: none;"></div>
+        </div>
+      </section>
+
+      <!-- Draggable Split Resizer -->
+      <div class="resizer" id="paneResizer" title="Drag to resize panels"></div>
+
+      <!-- Right Panel: Raw Binary Hex & ASCII Dump Viewer -->
+      <section class="panel panel-right" id="rightPanel">
+        <div class="panel-header">
+          <div class="panel-title">Binary Hex & ASCII Inspector</div>
+          <div class="hex-range-controls">
+            <label for="windowSizeSelect" style="font-size: 12px; color: var(--text-secondary);">View Window:</label>
+            <select id="windowSizeSelect" class="range-select" disabled>
+              <option value="4096" selected>First 4 KB (4,096 B)</option>
+              <option value="16384">First 16 KB (16,384 B)</option>
+              <option value="65536">First 64 KB (65,536 B)</option>
+              <option value="262144">First 256 KB (262,144 B)</option>
+              <option value="all">Full File (May be slow if large)</option>
+            </select>
+          </div>
+        </div>
+        <div class="hex-toolbar" id="hexToolbar" style="display: none;">
+          <span id="hexRangeLabel" style="font-family: var(--font-mono); color: var(--text-secondary);">Showing 0x00000000 - 0x00000000</span>
+          <span id="hexWarningLabel" style="color: #d29922;"></span>
+        </div>
+        <div class="panel-body" id="hexPanelBody">
+          <div id="hexContainer" class="hex-container"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    /**
+     * ==========================================================================
+     * WAV Header Parser & Binary Hex Inspector
+     * Pure Vanilla JavaScript (Zero External Dependencies)
+     * ==========================================================================
+     */
+
+    "use strict";
+
+    /**
+     * Lookup table for standard WAVE format tags (wFormatTag)
+     */
+    const WAVE_FORMAT_TAGS = {
+      0x0001: "PCM (Linear Uncompressed)",
+      0x0002: "Microsoft ADPCM",
+      0x0003: "IEEE Float",
+      0x0006: "ITU G.711 A-law",
+      0x0007: "ITU G.711 u-law",
+      0x0011: "IMA ADPCM (DVI)",
+      0x0016: "ITU G.723 ADPCM",
+      0x0031: "GSM 6.10",
+      0x0040: "ITU G.721 ADPCM",
+      0x0050: "MPEG",
+      0x0055: "ISO/MPEG Layer 3 (MP3)",
+      0xFFFE: "WAVE_FORMAT_EXTENSIBLE"
+    };
+
+    /**
+     * Lookup table for standard RIFF LIST/INFO metadata FourCC codes
+     */
+    const INFO_TAGS = {
+      IARL: "Archival Location",
+      IART: "Artist",
+      ICMS: "Commissioned",
+      ICMT: "Comments",
+      ICOP: "Copyright",
+      ICRD: "Creation Date",
+      IENG: "Engineer",
+      IGNR: "Genre",
+      IKEY: "Keywords",
+      IMED: "Medium",
+      INAM: "Title / Name",
+      IPRD: "Product / Album",
+      ISBJ: "Subject",
+      ISFT: "Software",
+      ISRC: "Source",
+      ISRF: "Source Form",
+      ITCH: "Technician"
+    };
+
+    /**
+     * Utility helper functions for formatting hex offsets, strings, and durations
+     */
+    const FormatUtils = {
+      toHex(num, pad = 2) {
+        return "0x" + (num >>> 0).toString(16).toUpperCase().padStart(pad, "0");
+      },
+
+      toRawHex(num, pad = 2) {
+        return (num >>> 0).toString(16).toUpperCase().padStart(pad, "0");
+      },
+
+      formatRange(start, length) {
+        if (length <= 0) return `${this.toHex(start, 4)} (0 B)`;
+        const end = start + length - 1;
+        return `${this.toHex(start, 4)} - ${this.toHex(end, 4)} (${length} B)`;
+      },
+
+      formatBytes(bytes) {
+        if (bytes === 0) return "0 B";
+        const k = 1024;
+        const sizes = ["B", "KB", "MB", "GB"];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+      },
+
+      formatDuration(seconds) {
+        if (!isFinite(seconds) || seconds < 0) return "00:00.000";
+        const mins = Math.floor(seconds / 60);
+        const secs = Math.floor(seconds % 60);
+        const ms = Math.floor((seconds - Math.floor(seconds)) * 1000);
+        return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(ms).padStart(3, "0")} (${seconds.toFixed(3)}s)`;
+      },
+
+      readAscii(dataView, offset, length) {
+        let result = "";
+        const max = Math.min(dataView.byteLength, offset + length);
+        for (let i = offset; i < max; i++) {
+          const code = dataView.getUint8(i);
+          result += (code >= 32 && code <= 126) ? String.fromCharCode(code) : ".";
+        }
+        return result;
+      },
+
+      readNullTerminatedString(dataView, offset, maxLength) {
+        let result = "";
+        const max = Math.min(dataView.byteLength, offset + maxLength);
+        for (let i = offset; i < max; i++) {
+          const code = dataView.getUint8(i);
+          if (code === 0) break;
+          result += (code >= 32 && code <= 126) ? String.fromCharCode(code) : " ";
+        }
+        return result.trim();
+      },
+
+      formatGuid(dataView, offset) {
+        if (offset + 16 > dataView.byteLength) return "Invalid GUID";
+        const d1 = this.toRawHex(dataView.getUint32(offset, true), 8);
+        const d2 = this.toRawHex(dataView.getUint16(offset + 4, true), 4);
+        const d3 = this.toRawHex(dataView.getUint16(offset + 6, true), 4);
+        let d4 = "";
+        for (let i = 8; i < 10; i++) d4 += this.toRawHex(dataView.getUint8(offset + i), 2);
+        let d5 = "";
+        for (let i = 10; i < 16; i++) d5 += this.toRawHex(dataView.getUint8(offset + i), 2);
+        return `{${d1}-${d2}-${d3}-${d4}-${d5}}`;
+      }
+    };
+
+    /**
+     * ==========================================================================
+     * WavParser: Parses RIFF/WAVE binary structure using DataView
+     * ==========================================================================
+     */
+    class WavParser {
+      constructor(arrayBuffer, fileName) {
+        this.buffer = arrayBuffer;
+        this.view = new DataView(arrayBuffer);
+        this.fileName = fileName;
+        this.chunks = [];
+        this.flatFields = [];
+        this.summary = {
+          fileName: fileName,
+          fileSize: arrayBuffer.byteLength,
+          audioFormat: null,
+          audioFormatName: "Unknown",
+          numChannels: null,
+          sampleRate: null,
+          byteRate: null,
+          blockAlign: null,
+          bitsPerSample: null,
+          dataSize: 0,
+          duration: 0
+        };
+      }
+
+      parse() {
+        if (this.view.byteLength < 12) {
+          throw new Error("File is too small (< 12 bytes) to be a valid RIFF/WAVE file.");
+        }
+
+        const riffId = FormatUtils.readAscii(this.view, 0, 4);
+        if (riffId !== "RIFF" && riffId !== "RF64") {
+          throw new Error(`Invalid header signature "${riffId}". Expected "RIFF" at offset 0x0000.`);
+        }
+
+        const riffSize = this.view.getUint32(4, true);
+        const formatId = FormatUtils.readAscii(this.view, 8, 4);
+        if (formatId !== "WAVE") {
+          throw new Error(`Invalid RIFF format "${formatId}". Expected "WAVE" at offset 0x0008.`);
+        }
+
+        // Top-level RIFF Header Node
+        const riffNode = {
+          id: "chunk_riff",
+          title: `RIFF Header (${riffId})`,
+          badge: "12 bytes",
+          category: "riff",
+          start: 0,
+          length: 12,
+          fields: [
+            this.createField("ChunkID", `"${riffId}" (Big-Endian FourCC)`, 0, 4, "riff"),
+            this.createField("ChunkSize", `${riffSize.toLocaleString()} bytes (${FormatUtils.toHex(riffSize, 8)})`, 4, 4, "riff"),
+            this.createField("Format", `"${formatId}" (Big-Endian FourCC)`, 8, 4, "riff")
+          ]
+        };
+        this.chunks.push(riffNode);
+
+        // Iterate through sub-chunks starting at offset 12
+        let offset = 12;
+        const totalBytes = this.view.byteLength;
+
+        while (offset + 8 <= totalBytes) {
+          const chunkId = FormatUtils.readAscii(this.view, offset, 4);
+          const chunkSize = this.view.getUint32(offset + 4, true);
+          const payloadStart = offset + 8;
+          const safePayloadLen = Math.min(chunkSize, Math.max(0, totalBytes - payloadStart));
+          const totalChunkLen = 8 + safePayloadLen;
+
+          let parsedChunk;
+          switch (chunkId) {
+            case "fmt ":
+              parsedChunk = this.parseFmtChunk(offset, chunkSize, safePayloadLen);
+              break;
+            case "data":
+              parsedChunk = this.parseDataChunk(offset, chunkSize, safePayloadLen);
+              break;
+            case "fact":
+              parsedChunk = this.parseFactChunk(offset, chunkSize, safePayloadLen);
+              break;
+            case "LIST":
+              parsedChunk = this.parseListChunk(offset, chunkSize, safePayloadLen);
+              break;
+            case "cue ":
+              parsedChunk = this.parseCueChunk(offset, chunkSize, safePayloadLen);
+              break;
+            case "smpl":
+              parsedChunk = this.parseSmplChunk(offset, chunkSize, safePayloadLen);
+              break;
+            default:
+              parsedChunk = this.parseGenericChunk(chunkId, offset, chunkSize, safePayloadLen);
+              break;
+          }
+
+          this.chunks.push(parsedChunk);
+
+          // RIFF chunks are word-aligned (padded by 1 byte if chunkSize is odd)
+          const padding = chunkSize % 2 !== 0 ? 1 : 0;
+          if (padding === 1 && offset + 8 + chunkSize < totalBytes) {
+            parsedChunk.fields.push(
+              this.createField("PaddingByte", "0x00 (RIFF Word Alignment)", offset + 8 + chunkSize, 1, parsedChunk.category)
+            );
+            parsedChunk.length += 1;
+          }
+
+          const nextOffset = offset + 8 + chunkSize + padding;
+          if (nextOffset <= offset) {
+            // Prevent infinite loop on corrupted zero-size or negative overflow chunks
+            break;
+          }
+          offset = nextOffset;
+        }
+
+        // Calculate duration if byteRate and dataSize are known
+        if (this.summary.byteRate && this.summary.byteRate > 0 && this.summary.dataSize > 0) {
+          this.summary.duration = this.summary.dataSize / this.summary.byteRate;
+        }
+
+        return {
+          summary: this.summary,
+          chunks: this.chunks,
+          flatFields: this.flatFields
+        };
+      }
+
+      createField(name, value, start, length, category) {
+        const field = {
+          id: `field_${this.flatFields.length}`,
+          name,
+          value,
+          start,
+          length,
+          end: start + length - 1,
+          category
+        };
+        this.flatFields.push(field);
+        return field;
+      }
+
+      parseFmtChunk(offset, chunkSize, safeLen) {
+        const cat = "fmt";
+        const fields = [
+          this.createField("Subchunk1ID", `"fmt " (Format Chunk)`, offset, 4, cat),
+          this.createField("Subchunk1Size", `${chunkSize} bytes`, offset + 4, 4, cat)
+        ];
+
+        const p = offset + 8;
+        if (safeLen >= 16) {
+          const audioFormat = this.view.getUint16(p, true);
+          const numChannels = this.view.getUint16(p + 2, true);
+          const sampleRate = this.view.getUint32(p + 4, true);
+          const byteRate = this.view.getUint32(p + 8, true);
+          const blockAlign = this.view.getUint16(p + 12, true);
+          const bitsPerSample = this.view.getUint16(p + 14, true);
+
+          const formatDesc = WAVE_FORMAT_TAGS[audioFormat] || "Unknown / Proprietary Format";
+          const channelDesc = numChannels === 1 ? "1 (Mono)" : numChannels === 2 ? "2 (Stereo)" : `${numChannels} Channels`;
+
+          this.summary.audioFormat = audioFormat;
+          this.summary.audioFormatName = `${formatDesc} (${FormatUtils.toHex(audioFormat, 4)})`;
+          this.summary.numChannels = channelDesc;
+          this.summary.sampleRate = `${sampleRate.toLocaleString()} Hz`;
+          this.summary.byteRate = byteRate;
+          this.summary.blockAlign = `${blockAlign} bytes`;
+          this.summary.bitsPerSample = `${bitsPerSample}-bit`;
+
+          fields.push(
+            this.createField("AudioFormat", `${FormatUtils.toHex(audioFormat, 4)} — ${formatDesc}`, p, 2, cat),
+            this.createField("NumChannels", channelDesc, p + 2, 2, cat),
+            this.createField("SampleRate", `${sampleRate.toLocaleString()} Hz`, p + 4, 4, cat),
+            this.createField("ByteRate", `${byteRate.toLocaleString()} B/sec`, p + 8, 4, cat),
+            this.createField("BlockAlign", `${blockAlign} bytes/frame`, p + 12, 2, cat),
+            this.createField("BitsPerSample", `${bitsPerSample} bits`, p + 14, 2, cat)
+          );
+        }
+
+        // Extended fmt fields (cbSize & Extensible parameters)
+        if (safeLen >= 18) {
+          const cbSize = this.view.getUint16(p + 16, true);
+          fields.push(this.createField("cbSize", `${cbSize} bytes (Extra format bytes)`, p + 16, 2, cat));
+
+          if (safeLen >= 40 && cbSize >= 22) {
+            const validBits = this.view.getUint16(p + 18, true);
+            const channelMask = this.view.getUint32(p + 20, true);
+            const subFormatGuid = FormatUtils.formatGuid(this.view, p + 24);
+            fields.push(
+              this.createField("wValidBitsPerSample", `${validBits} bits`, p + 18, 2, cat),
+              this.createField("dwChannelMask", FormatUtils.toHex(channelMask, 8), p + 20, 4, cat),
+              this.createField("SubFormat (GUID)", subFormatGuid, p + 24, 16, cat)
+            );
+          } else if (safeLen > 18) {
+            fields.push(this.createField("ExtraFormatData", `${safeLen - 18} bytes`, p + 18, safeLen - 18, cat));
+          }
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Format Chunk ("fmt ")`,
+          badge: `${chunkSize} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+
+      parseDataChunk(offset, chunkSize, safeLen) {
+        const cat = "data";
+        this.summary.dataSize = chunkSize;
+
+        const fields = [
+          this.createField("Subchunk2ID", `"data" (Audio Payload)`, offset, 4, cat),
+          this.createField("Subchunk2Size", `${chunkSize.toLocaleString()} bytes (${FormatUtils.formatBytes(chunkSize)})`, offset + 4, 4, cat)
+        ];
+
+        if (safeLen > 0) {
+          fields.push(
+            this.createField("AudioSampleData", `${safeLen.toLocaleString()} bytes of raw sample frames`, offset + 8, safeLen, cat)
+          );
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Data Chunk ("data")`,
+          badge: FormatUtils.formatBytes(chunkSize),
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+
+      parseFactChunk(offset, chunkSize, safeLen) {
+        const cat = "fact";
+        const fields = [
+          this.createField("ChunkID", `"fact" (Compressed Audio Info)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat)
+        ];
+
+        if (safeLen >= 4) {
+          const sampleLength = this.view.getUint32(offset + 8, true);
+          fields.push(
+            this.createField("dwSampleLength", `${sampleLength.toLocaleString()} samples/channel`, offset + 8, 4, cat)
+          );
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Fact Chunk ("fact")`,
+          badge: `${chunkSize} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+
+      parseListChunk(offset, chunkSize, safeLen) {
+        const cat = "list";
+        const listType = safeLen >= 4 ? FormatUtils.readAscii(this.view, offset + 8, 4) : "????";
+        const fields = [
+          this.createField("ChunkID", `"LIST" (Metadata Container)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat),
+          this.createField("ListTypeID", `"${listType}"`, offset + 8, Math.min(4, safeLen), cat)
+        ];
+
+        // Parse nested sub-chunks inside LIST (e.g., INFO tags)
+        let cursor = offset + 12;
+        const end = offset + 8 + safeLen;
+        while (cursor + 8 <= end) {
+          const subId = FormatUtils.readAscii(this.view, cursor, 4);
+          const subSize = this.view.getUint32(cursor + 4, true);
+          const subSafeLen = Math.min(subSize, Math.max(0, end - (cursor + 8)));
+          const label = INFO_TAGS[subId] ? `${subId} (${INFO_TAGS[subId]})` : subId;
+          const textVal = FormatUtils.readNullTerminatedString(this.view, cursor + 8, subSafeLen);
+
+          fields.push(
+            this.createField(label, `"${textVal}"`, cursor, 8 + subSafeLen, cat)
+          );
+
+          const pad = subSize % 2 !== 0 ? 1 : 0;
+          const next = cursor + 8 + subSize + pad;
+          if (next <= cursor) break;
+          cursor = next;
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `LIST Chunk ("${listType}")`,
+          badge: `${chunkSize} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+
+      parseCueChunk(offset, chunkSize, safeLen) {
+        const cat = "other";
+        const fields = [
+          this.createField("ChunkID", `"cue " (Cue Points)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat)
+        ];
+
+        if (safeLen >= 4) {
+          const cueCount = this.view.getUint32(offset + 8, true);
+          fields.push(this.createField("dwCuePoints", `${cueCount} cue point(s)`, offset + 8, 4, cat));
+
+          let cursor = offset + 12;
+          const end = offset + 8 + safeLen;
+          let idx = 0;
+          while (cursor + 24 <= end && idx < cueCount) {
+            const cueId = this.view.getUint32(cursor, true);
+            const pos = this.view.getUint32(cursor + 4, true);
+            const fcc = FormatUtils.readAscii(this.view, cursor + 8, 4);
+            const sampleOffset = this.view.getUint32(cursor + 20, true);
+            fields.push(
+              this.createField(`CuePoint[${idx}]`, `ID=${cueId}, Pos=${pos}, Chunk="${fcc}", SampleOffset=${sampleOffset}`, cursor, 24, cat)
+            );
+            cursor += 24;
+            idx++;
+          }
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Cue Chunk ("cue ")`,
+          badge: `${chunkSize} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+
+      parseSmplChunk(offset, chunkSize, safeLen) {
+        const cat = "other";
+        const fields = [
+          this.createField("ChunkID", `"smpl" (Sampler Chunk)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat)
+        ];
+
+        if (safeLen >= 36) {
+          const p = offset + 8;
+          const manufacturer = this.view.getUint32(p, true);
+          const product = this.view.getUint32(p + 4, true);
+          const samplePeriod = this.view.getUint32(p + 8, true);
+          const midiUnityNote = this.view.getUint32(p + 12, true);
+          const numSampleLoops = this.view.getUint32(p + 28, true);
+
+          fields.push(
+            this.createField("Manufacturer", FormatUtils.toHex(manufacturer, 8), p, 4, cat),
+            this.createField("Product", FormatUtils.toHex(product, 8), p + 4, 4, cat),
+            this.createField("SamplePeriod", `${samplePeriod} ns`, p + 8, 4, cat),
+            this.createField("MIDIUnityNote", `Note ${midiUnityNote}`, p + 12, 4, cat),
+            this.createField("cSampleLoops", `${numSampleLoops} loop(s)`, p + 28, 4, cat)
+          );
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Sampler Chunk ("smpl")`,
+          badge: `${chunkSize} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+
+      parseGenericChunk(chunkId, offset, chunkSize, safeLen) {
+        const cat = "other";
+        const fields = [
+          this.createField("ChunkID", `"${chunkId}" (Unknown / Custom Chunk)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize.toLocaleString()} bytes`, offset + 4, 4, cat)
+        ];
+
+        if (safeLen > 0) {
+          fields.push(
+            this.createField("RawPayload", `${safeLen.toLocaleString()} bytes`, offset + 8, safeLen, cat)
+          );
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Unknown Chunk ("${chunkId}")`,
+          badge: `${chunkSize} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields
+        };
+      }
+    }
+
+    /**
+     * ==========================================================================
+     * Synthetic WAV Generator (Creates a valid PCM 16-bit Stereo WAV ArrayBuffer)
+     * ==========================================================================
+     */
+    function createSampleWavBuffer() {
+      const sampleRate = 44100;
+      const numChannels = 2;
+      const bitsPerSample = 16;
+      const durationSec = 0.05; // 50ms compact buffer (~8.8 KB) for instant exploration
+      const numSamples = Math.floor(sampleRate * durationSec);
+      const blockAlign = (numChannels * bitsPerSample) / 8;
+      const byteRate = sampleRate * blockAlign;
+      const dataSize = numSamples * blockAlign;
+
+      // Include a small LIST/INFO chunk so users can see multiple chunk types
+      const infoTag = "INAM";
+      const infoVal = "Sample 440Hz Sine\0"; // 18 bytes (even)
+      const listPayloadSize = 4 + 8 + infoVal.length; // "INFO" + "INAM" + size + string
+
+      const totalSize = 12 + (8 + 16) + (8 + listPayloadSize) + (8 + dataSize);
+      const buffer = new ArrayBuffer(totalSize);
+      const view = new DataView(buffer);
+
+      let pos = 0;
+      const writeStr = (str) => {
+        for (let i = 0; i < str.length; i++) {
+          view.setUint8(pos++, str.charCodeAt(i));
+        }
+      };
+
+      // 1. RIFF Header
+      writeStr("RIFF");
+      view.setUint32(pos, totalSize - 8, true); pos += 4;
+      writeStr("WAVE");
+
+      // 2. fmt Chunk
+      writeStr("fmt ");
+      view.setUint32(pos, 16, true); pos += 4;
+      view.setUint16(pos, 1, true); pos += 2; // PCM
+      view.setUint16(pos, numChannels, true); pos += 2;
+      view.setUint32(pos, sampleRate, true); pos += 4;
+      view.setUint32(pos, byteRate, true); pos += 4;
+      view.setUint16(pos, blockAlign, true); pos += 2;
+      view.setUint16(pos, bitsPerSample, true); pos += 2;
+
+      // 3. LIST / INFO Chunk
+      writeStr("LIST");
+      view.setUint32(pos, listPayloadSize, true); pos += 4;
+      writeStr("INFO");
+      writeStr(infoTag);
+      view.setUint32(pos, infoVal.length, true); pos += 4;
+      writeStr(infoVal);
+
+      // 4. data Chunk (440 Hz Left / 554.37 Hz Right Sine Wave)
+      writeStr("data");
+      view.setUint32(pos, dataSize, true); pos += 4;
+
+      for (let i = 0; i < numSamples; i++) {
+        const t = i / sampleRate;
+        const leftSample = Math.round(Math.sin(2 * Math.PI * 440 * t) * 16000);
+        const rightSample = Math.round(Math.sin(2 * Math.PI * 554.37 * t) * 16000);
+        view.setInt16(pos, leftSample, true); pos += 2;
+        view.setInt16(pos, rightSample, true); pos += 2;
+      }
+
+      return buffer;
+    }
+
+    /**
+     * ==========================================================================
+     * UI Controller & Bidirectional State Manager
+     * ==========================================================================
+     */
+    const AppController = {
+      state: {
+        buffer: null,
+        uint8View: null,
+        parsed: null,
+        byteMap: null, // Maps each byte index (for header/parsed fields) to field metadata
+        selectedRange: null, // { start, end, label }
+        windowStart: 0,
+        windowSize: 4096
+      },
+
+      init() {
+        this.cacheDOM();
+        this.initTheme();
+        this.bindEvents();
+      },
+
+      cacheDOM() {
+        this.dom = {
+          fileInput: document.getElementById("fileInput"),
+          selectFileBtn: document.getElementById("selectFileBtn"),
+          generateSampleBtn: document.getElementById("generateSampleBtn"),
+          themeToggleBtn: document.getElementById("themeToggleBtn"),
+          themeIconSun: document.getElementById("themeIconSun"),
+          themeIconMoon: document.getElementById("themeIconMoon"),
+          workspace: document.getElementById("workspace"),
+          leftPanel: document.getElementById("leftPanel"),
+          paneResizer: document.getElementById("paneResizer"),
+          dropOverlay: document.getElementById("dropOverlay"),
+          toastContainer: document.getElementById("toastContainer"),
+          inspectorStatus: document.getElementById("inspectorStatus"),
+          expandAllBtn: document.getElementById("expandAllBtn"),
+          collapseAllBtn: document.getElementById("collapseAllBtn"),
+          windowSizeSelect: document.getElementById("windowSizeSelect"),
+          emptyState: document.getElementById("emptyState"),
+          treeContainer: document.getElementById("treeContainer"),
+          hexToolbar: document.getElementById("hexToolbar"),
+          hexRangeLabel: document.getElementById("hexRangeLabel"),
+          hexWarningLabel: document.getElementById("hexWarningLabel"),
+          hexPanelBody: document.getElementById("hexPanelBody"),
+          hexContainer: document.getElementById("hexContainer"),
+          sumFileName: document.getElementById("sumFileName"),
+          sumFileSize: document.getElementById("sumFileSize"),
+          sumFormat: document.getElementById("sumFormat"),
+          sumChannels: document.getElementById("sumChannels"),
+          sumSampleRate: document.getElementById("sumSampleRate"),
+          sumBitDepth: document.getElementById("sumBitDepth"),
+          sumByteRate: document.getElementById("sumByteRate"),
+          sumBlockAlign: document.getElementById("sumBlockAlign"),
+          sumDuration: document.getElementById("sumDuration"),
+          sumDataSize: document.getElementById("sumDataSize")
+        };
+      },
+
+      bindEvents() {
+        this.dom.selectFileBtn.addEventListener("click", () => this.dom.fileInput.click());
+        this.dom.fileInput.addEventListener("change", (e) => {
+          if (e.target.files && e.target.files[0]) {
+            this.handleFile(e.target.files[0]);
+            e.target.value = "";
+          }
+        });
+
+        this.dom.generateSampleBtn.addEventListener("click", () => this.loadSyntheticSample());
+        this.dom.themeToggleBtn.addEventListener("click", () => this.toggleTheme());
+
+        // Global Drag & Drop Support
+        let dragCounter = 0;
+        window.addEventListener("dragenter", (e) => {
+          e.preventDefault();
+          dragCounter++;
+          this.dom.dropOverlay.classList.add("active");
+        });
+
+        window.addEventListener("dragleave", (e) => {
+          e.preventDefault();
+          dragCounter--;
+          if (dragCounter <= 0) {
+            dragCounter = 0;
+            this.dom.dropOverlay.classList.remove("active");
+          }
+        });
+
+        window.addEventListener("dragover", (e) => {
+          e.preventDefault();
+        });
+
+        window.addEventListener("drop", (e) => {
+          e.preventDefault();
+          dragCounter = 0;
+          this.dom.dropOverlay.classList.remove("active");
+          if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+            this.handleFile(e.dataTransfer.files[0]);
+          }
+        });
+
+        // Expand / Collapse All Tree Nodes
+        this.dom.expandAllBtn.addEventListener("click", () => {
+          document.querySelectorAll(".tree-node").forEach((node) => node.classList.remove("collapsed"));
+        });
+
+        this.dom.collapseAllBtn.addEventListener("click", () => {
+          document.querySelectorAll(".tree-node").forEach((node) => node.classList.add("collapsed"));
+        });
+
+        // Hex View Window Size Selector
+        this.dom.windowSizeSelect.addEventListener("change", (e) => {
+          const val = e.target.value;
+          this.state.windowSize = val === "all" ? this.state.uint8View.length : parseInt(val, 10);
+          this.renderHexView();
+          if (this.state.selectedRange) {
+            this.applyHexSelectionHighlight(this.state.selectedRange.start, this.state.selectedRange.end, false);
+          }
+        });
+
+        this.bindResizerEvents();
+      },
+
+      bindResizerEvents() {
+        let isResizing = false;
+
+        this.dom.paneResizer.addEventListener("mousedown", (e) => {
+          if (window.innerWidth <= 960) return;
+          isResizing = true;
+          this.dom.paneResizer.classList.add("dragging");
+          document.body.style.cursor = "col-resize";
+          document.body.style.userSelect = "none";
+          e.preventDefault();
+        });
+
+        window.addEventListener("mousemove", (e) => {
+          if (!isResizing) return;
+          const rect = this.dom.workspace.getBoundingClientRect();
+          const minLeft = 240;
+          const minRight = 280;
+          const maxLeft = rect.width - minRight - this.dom.paneResizer.offsetWidth;
+          const clampedWidth = Math.max(minLeft, Math.min(maxLeft, e.clientX - rect.left));
+          this.dom.leftPanel.style.width = `${clampedWidth}px`;
+        });
+
+        window.addEventListener("mouseup", () => {
+          if (!isResizing) return;
+          isResizing = false;
+          this.dom.paneResizer.classList.remove("dragging");
+          document.body.style.cursor = "";
+          document.body.style.userSelect = "";
+        });
+      },
+
+      initTheme() {
+        let savedTheme = "dark";
+        try {
+          savedTheme = localStorage.getItem("wav-parser-theme") || "dark";
+        } catch (e) {
+          savedTheme = "dark";
+        }
+        this.applyTheme(savedTheme);
+      },
+
+      toggleTheme() {
+        const current = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+        const next = current === "light" ? "dark" : "light";
+        this.applyTheme(next);
+        try {
+          localStorage.setItem("wav-parser-theme", next);
+        } catch (e) {
+          // Ignore storage errors in restricted contexts
+        }
+      },
+
+      applyTheme(theme) {
+        if (theme === "light") {
+          document.documentElement.setAttribute("data-theme", "light");
+          this.dom.themeIconSun.style.display = "none";
+          this.dom.themeIconMoon.style.display = "block";
+          this.dom.themeToggleBtn.title = "Switch to Dark Mode";
+        } else {
+          document.documentElement.removeAttribute("data-theme");
+          this.dom.themeIconSun.style.display = "block";
+          this.dom.themeIconMoon.style.display = "none";
+          this.dom.themeToggleBtn.title = "Switch to Light Mode";
+        }
+      },
+
+      showToast(message, type = "info") {
+        const toast = document.createElement("div");
+        toast.className = `toast ${type}`;
+        toast.innerHTML = `
+          <span>${message}</span>
+          <button style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-weight:bold;" onclick="this.parentElement.remove()">✕</button>
+        `;
+        this.dom.toastContainer.appendChild(toast);
+        setTimeout(() => {
+          if (toast.parentElement) toast.remove();
+        }, 5000);
+      },
+
+      handleFile(file) {
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          try {
+            this.loadArrayBuffer(event.target.result, file.name);
+            this.showToast(`Successfully parsed "${file.name}"`, "success");
+          } catch (err) {
+            this.showToast(`Parse Error: ${err.message}`, "error");
+          }
+        };
+        reader.onerror = () => {
+          this.showToast("Failed to read file from disk.", "error");
+        };
+        reader.readAsArrayBuffer(file);
+      },
+
+      loadSyntheticSample() {
+        try {
+          const sampleBuffer = createSampleWavBuffer();
+          this.loadArrayBuffer(sampleBuffer, "synthetic_sample_440hz.wav");
+          this.showToast("Generated and loaded synthetic 44.1kHz 16-bit Stereo WAV.", "success");
+        } catch (err) {
+          this.showToast(`Error generating sample: ${err.message}`, "error");
+        }
+      },
+
+      loadArrayBuffer(arrayBuffer, fileName) {
+        const parser = new WavParser(arrayBuffer, fileName);
+        const parsed = parser.parse();
+
+        this.state.buffer = arrayBuffer;
+        this.state.uint8View = new Uint8Array(arrayBuffer);
+        this.state.parsed = parsed;
+        this.state.selectedRange = null;
+        this.state.windowStart = 0;
+
+        // Reset view window default to 4KB for optimal performance on large files
+        this.dom.windowSizeSelect.value = "4096";
+        this.state.windowSize = Math.min(4096, this.state.uint8View.length);
+
+        this.buildByteLookupMap();
+        this.updateSummaryBar(parsed.summary);
+        this.renderTree(parsed.chunks);
+        this.renderHexView();
+
+        this.dom.emptyState.style.display = "none";
+        this.dom.treeContainer.style.display = "block";
+        this.dom.hexToolbar.style.display = "flex";
+        this.dom.expandAllBtn.disabled = false;
+        this.dom.collapseAllBtn.disabled = false;
+        this.dom.windowSizeSelect.disabled = false;
+        this.dom.inspectorStatus.textContent = `Loaded ${fileName} (${FormatUtils.formatBytes(arrayBuffer.byteLength)}) — Click any field or hex byte`;
+      },
+
+      /**
+       * Builds a fast lookup structure mapping byte offsets to their semantic chunk/field
+       */
+      buildByteLookupMap() {
+        const totalLen = this.state.uint8View.length;
+        // Cap direct per-byte map at 10MB to keep memory lean; fallback range search handles larger offsets
+        const mapLimit = Math.min(totalLen, 10 * 1024 * 1024);
+        const fieldRefArray = new Array(mapLimit).fill(null);
+
+        for (const field of this.state.parsed.flatFields) {
+          const end = Math.min(field.end, mapLimit - 1);
+          for (let i = field.start; i <= end; i++) {
+            fieldRefArray[i] = field;
+          }
+        }
+        this.state.byteMap = fieldRefArray;
+      },
+
+      getFieldAtOffset(byteOffset) {
+        if (this.state.byteMap && byteOffset < this.state.byteMap.length) {
+          return this.state.byteMap[byteOffset];
+        }
+        for (const field of this.state.parsed.flatFields) {
+          if (byteOffset >= field.start && byteOffset <= field.end) {
+            return field;
+          }
+        }
+        return null;
+      },
+
+      updateSummaryBar(summary) {
+        this.dom.sumFileName.textContent = summary.fileName;
+        this.dom.sumFileName.title = summary.fileName;
+        this.dom.sumFileSize.textContent = `${FormatUtils.formatBytes(summary.fileSize)} (${summary.fileSize.toLocaleString()} B)`;
+        this.dom.sumFormat.textContent = summary.audioFormatName;
+        this.dom.sumFormat.title = summary.audioFormatName;
+        this.dom.sumChannels.textContent = summary.numChannels || "-";
+        this.dom.sumSampleRate.textContent = summary.sampleRate || "-";
+        this.dom.sumBitDepth.textContent = summary.bitsPerSample || "-";
+        this.dom.sumByteRate.textContent = summary.byteRate ? `${summary.byteRate.toLocaleString()} B/s` : "-";
+        this.dom.sumBlockAlign.textContent = summary.blockAlign || "-";
+        this.dom.sumDuration.textContent = summary.duration ? FormatUtils.formatDuration(summary.duration) : "-";
+        this.dom.sumDataSize.textContent = summary.dataSize ? `${FormatUtils.formatBytes(summary.dataSize)} (${summary.dataSize.toLocaleString()} B)` : "-";
+      },
+
+      renderTree(chunks) {
+        const container = this.dom.treeContainer;
+        container.innerHTML = "";
+
+        chunks.forEach((chunk) => {
+          const nodeEl = document.createElement("div");
+          nodeEl.className = "tree-node";
+          nodeEl.dataset.chunkId = chunk.id;
+
+          const headerEl = document.createElement("div");
+          headerEl.className = `tree-node-header type-${chunk.category}`;
+          headerEl.dataset.start = chunk.start;
+          headerEl.dataset.end = chunk.start + chunk.length - 1;
+
+          headerEl.innerHTML = `
+            <div class="tree-node-title">
+              <span class="chevron">▼</span>
+              <span>${chunk.title}</span>
+              <span class="chunk-badge">${chunk.badge}</span>
+            </div>
+            <span class="field-offset">${FormatUtils.formatRange(chunk.start, chunk.length)}</span>
+          `;
+
+          // Clicking chunk header toggles collapse & highlights entire chunk range in Hex view
+          headerEl.addEventListener("click", (e) => {
+            nodeEl.classList.toggle("collapsed");
+            this.selectRange(chunk.start, chunk.start + chunk.length - 1, chunk.title, headerEl);
+          });
+
+          const childrenEl = document.createElement("div");
+          childrenEl.className = "tree-children";
+
+          chunk.fields.forEach((field) => {
+            const rowEl = document.createElement("div");
+            rowEl.className = "field-row";
+            rowEl.id = `tree_${field.id}`;
+            rowEl.dataset.fieldId = field.id;
+            rowEl.dataset.start = field.start;
+            rowEl.dataset.end = field.end;
+
+            rowEl.innerHTML = `
+              <div class="field-name" title="${field.name}">${field.name}</div>
+              <div class="field-value-wrap">
+                <span class="field-value" title="${field.value}">${field.value}</span>
+                <button class="copy-btn" type="button" title="Copy value">Copy</button>
+              </div>
+              <div class="field-offset">${FormatUtils.formatRange(field.start, field.length)}</div>
+            `;
+
+            // Copy button handler
+            const copyBtn = rowEl.querySelector(".copy-btn");
+            copyBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              this.copyTextToClipboard(field.value);
+              this.showToast(`Copied "${field.name}": ${field.value}`, "info");
+            });
+
+            // Field selection handler -> highlights corresponding Hex bytes
+            rowEl.addEventListener("click", () => {
+              this.selectRange(field.start, field.end, `${chunk.title} → ${field.name}`, rowEl);
+            });
+
+            childrenEl.appendChild(rowEl);
+          });
+
+          nodeEl.appendChild(headerEl);
+          nodeEl.appendChild(childrenEl);
+          container.appendChild(nodeEl);
+        });
+      },
+
+      renderHexView() {
+        const bytes = this.state.uint8View;
+        if (!bytes) return;
+
+        const startOffset = this.state.windowStart;
+        const endOffset = Math.min(bytes.length, startOffset + this.state.windowSize);
+        const container = this.dom.hexContainer;
+
+        this.dom.hexRangeLabel.textContent = `Showing ${FormatUtils.toHex(startOffset, 8)} - ${FormatUtils.toHex(Math.max(0, endOffset - 1), 8)} of ${bytes.length.toLocaleString()} bytes`;
+        this.dom.hexWarningLabel.textContent = endOffset < bytes.length
+          ? `Showing window slice for smooth performance (${(bytes.length - endOffset).toLocaleString()} bytes remaining)`
+          : "Full file loaded in Hex view";
+
+        const fragment = document.createDocumentFragment();
+
+        // Column Header Row
+        const headerRow = document.createElement("div");
+        headerRow.className = "hex-header-row";
+        let headerColsHtml = "";
+        for (let i = 0; i < 16; i++) {
+          if (i === 8) {
+            headerColsHtml += `<span class="hex-byte-spacer"></span>`;
+          }
+          headerColsHtml += `<span class="hex-header-col">${FormatUtils.toRawHex(i, 2)}</span>`;
+        }
+        headerRow.innerHTML = `
+          <div class="hex-offset-col">Offset</div>
+          <div class="hex-bytes-col">${headerColsHtml}</div>
+          <div class="hex-ascii-col">ASCII</div>
+        `;
+        fragment.appendChild(headerRow);
+
+        for (let rowOffset = startOffset; rowOffset < endOffset; rowOffset += 16) {
+          const rowEl = document.createElement("div");
+          rowEl.className = "hex-row";
+
+          const offsetCol = document.createElement("div");
+          offsetCol.className = "hex-offset-col";
+          offsetCol.textContent = FormatUtils.toRawHex(rowOffset, 8);
+
+          const bytesCol = document.createElement("div");
+          bytesCol.className = "hex-bytes-col";
+
+          const asciiCol = document.createElement("div");
+          asciiCol.className = "hex-ascii-col";
+
+          for (let i = 0; i < 16; i++) {
+            if (i === 8) {
+              const spacer = document.createElement("span");
+              spacer.className = "hex-byte-spacer";
+              bytesCol.appendChild(spacer);
+            }
+
+            const byteIdx = rowOffset + i;
+            const byteSpan = document.createElement("span");
+            byteSpan.className = "hex-byte";
+
+            const asciiSpan = document.createElement("span");
+            asciiSpan.className = "ascii-char";
+
+            if (byteIdx < endOffset) {
+              const val = bytes[byteIdx];
+              const fieldInfo = this.getFieldAtOffset(byteIdx);
+              const hlClass = fieldInfo ? `hl-${fieldInfo.category}` : "";
+
+              if (hlClass) {
+                byteSpan.classList.add(hlClass);
+                asciiSpan.classList.add(hlClass);
+              }
+
+              byteSpan.textContent = FormatUtils.toRawHex(val, 2);
+              byteSpan.dataset.offset = byteIdx;
+
+              asciiSpan.textContent = (val >= 32 && val <= 126) ? String.fromCharCode(val) : ".";
+              asciiSpan.dataset.offset = byteIdx;
+
+              const onByteClick = () => this.handleHexByteClick(byteIdx);
+              byteSpan.addEventListener("click", onByteClick);
+              asciiSpan.addEventListener("click", onByteClick);
+            } else {
+              byteSpan.textContent = "  ";
+              byteSpan.style.cursor = "default";
+              asciiSpan.textContent = " ";
+              asciiSpan.style.cursor = "default";
+            }
+
+            bytesCol.appendChild(byteSpan);
+            asciiCol.appendChild(asciiSpan);
+          }
+
+          rowEl.appendChild(offsetCol);
+          rowEl.appendChild(bytesCol);
+          rowEl.appendChild(asciiCol);
+          fragment.appendChild(rowEl);
+        }
+
+        container.innerHTML = "";
+        container.appendChild(fragment);
+      },
+
+      /**
+       * Left Tree -> Right Hex Selection
+       */
+      selectRange(start, end, label, activeTreeElement) {
+        this.state.selectedRange = { start, end, label };
+
+        // Clear previous tree selection
+        document.querySelectorAll(".field-row.selected, .tree-node-header.selected").forEach((el) => {
+          el.classList.remove("selected");
+        });
+        if (activeTreeElement) {
+          activeTreeElement.classList.add("selected");
+        }
+
+        this.dom.inspectorStatus.textContent = `Selected: ${label} [${FormatUtils.toHex(start, 4)} - ${FormatUtils.toHex(end, 4)}]`;
+
+        // If selected offset falls outside current Hex window, shift the window automatically
+        const currentEnd = this.state.windowStart + this.state.windowSize;
+        if (start < this.state.windowStart || start >= currentEnd) {
+          this.state.windowStart = Math.floor(start / 16) * 16;
+          this.renderHexView();
+        }
+
+        this.applyHexSelectionHighlight(start, end, true);
+      },
+
+      applyHexSelectionHighlight(start, end, shouldScroll = true) {
+        // Remove existing selected highlights
+        document.querySelectorAll(".hl-selected").forEach((el) => el.classList.remove("hl-selected"));
+
+        // Cap visual highlight DOM update to 4096 bytes for instant responsiveness on huge data chunks
+        const visualEnd = Math.min(end, start + 4095);
+        let firstElement = null;
+
+        for (let offset = start; offset <= visualEnd; offset++) {
+          const byteEl = this.dom.hexContainer.querySelector(`.hex-byte[data-offset="${offset}"]`);
+          const asciiEl = this.dom.hexContainer.querySelector(`.ascii-char[data-offset="${offset}"]`);
+          if (byteEl) {
+            byteEl.classList.add("hl-selected");
+            if (!firstElement) firstElement = byteEl;
+          }
+          if (asciiEl) {
+            asciiEl.classList.add("hl-selected");
+          }
+        }
+
+        if (shouldScroll && firstElement) {
+          firstElement.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      },
+
+      /**
+       * Right Hex Byte -> Left Tree Reverse Lookup & Highlight
+       */
+      handleHexByteClick(byteOffset) {
+        const field = this.getFieldAtOffset(byteOffset);
+
+        if (!field) {
+          this.dom.inspectorStatus.textContent = `Offset ${FormatUtils.toHex(byteOffset, 4)} (${byteOffset}) — Unmapped / Raw Trailing Bytes`;
+          this.applyHexSelectionHighlight(byteOffset, byteOffset, false);
+          return;
+        }
+
+        // Expand parent tree node if collapsed
+        const rowEl = document.getElementById(`tree_${field.id}`);
+        if (rowEl) {
+          const parentNode = rowEl.closest(".tree-node");
+          if (parentNode && parentNode.classList.contains("collapsed")) {
+            parentNode.classList.remove("collapsed");
+          }
+
+          document.querySelectorAll(".field-row.selected, .tree-node-header.selected").forEach((el) => {
+            el.classList.remove("selected");
+          });
+          rowEl.classList.add("selected");
+          rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+
+        this.state.selectedRange = { start: field.start, end: field.end, label: field.name };
+        this.applyHexSelectionHighlight(field.start, field.end, false);
+        this.dom.inspectorStatus.textContent = `Byte ${FormatUtils.toHex(byteOffset, 4)} belongs to: ${field.name} (${field.value})`;
+      },
+
+      copyTextToClipboard(text) {
+        const textArea = document.createElement("textarea");
+        textArea.value = text;
+        textArea.style.position = "fixed";
+        textArea.style.left = "-9999px";
+        document.body.appendChild(textArea);
+        textArea.select();
+        try {
+          document.execCommand("copy");
+        } catch (err) {
+          console.error("Clipboard copy failed", err);
+        }
+        document.body.removeChild(textArea);
+      }
+    };
+
+    // Initialize application once DOM is ready
+    window.addEventListener("DOMContentLoaded", () => {
+      AppController.init();
+    });
+  </script>
+</body>
+</html>
