@@ -1439,9 +1439,12 @@ function worldToLocal(o, p) {
   const d = rotatePt(p.x - c.x, p.y - c.y, -(o.rotation || 0));
   return { x: d.x + o.w / 2, y: d.y + o.h / 2 };
 }
-function hitObject(p) {
+function hitObject(p, skipImages) {
   for (let i = state.objects.length - 1; i >= 0; i--) {
     const o = state.objects[i];
+    // While a drawing tool is active, pasted image layers (e.g. the base picture)
+    // must not swallow clicks, otherwise nothing can be drawn on top of them.
+    if (skipImages && o.type === "image") continue;
     if (isBox(o)) {
       const l = worldToLocal(o, p);
       if (o.type === "pen") { if (distToPen(o, l) <= Math.max(8, o.strokeWidth + 4)) return o; continue; }
@@ -1597,7 +1600,7 @@ canvas.addEventListener("pointerdown", (e) => {
     const h = hitHandle(sel, p);
     if (h) { startTransform(sel, h, p); return; }
   }
-  const hit = hitObject(p);
+  const hit = hitObject(p, state.tool !== "select");
   const ctrlKey = e.ctrlKey || e.metaKey;
   if (hit) {
     // Clicking an existing object always selects (and lets you drag) it,
@@ -1814,7 +1817,7 @@ function updateCursor(e) {
   const p = toWorld(e);
   const sel = state.selectedIds.length === 1 ? state.objects.find((o) => o.id === state.selectedId) : null;
   if (sel && hitHandle(sel, p)) { canvas.style.cursor = "pointer"; return; }
-  if (hitObject(p)) { canvas.style.cursor = "move"; return; }
+  if (hitObject(p, state.tool !== "select")) { canvas.style.cursor = "move"; return; }
   canvas.style.cursor = "crosshair";
 }
 
@@ -2770,7 +2773,15 @@ const toolbar = document.getElementById("toolbar");
 toolbar.querySelectorAll(".tool").forEach((t) => t.addEventListener("click", () => {
   state.tool = t.dataset.tool; updateToolUI();
   canvas.style.cursor = "crosshair";
+  dropSelectedImageForDrawing();
 }));
+// Switching to a drawing tool deselects a selected image layer so its
+// resize/rotate handles don't interfere with drawing near its edges.
+function dropSelectedImageForDrawing() {
+  if (state.tool === "select") return;
+  const sel = state.selectedIds.length === 1 ? state.objects.find((o) => o.id === state.selectedId) : null;
+  if (sel && sel.type === "image") { selectOnly(null); render(); buildProps(); }
+}
 function updateToolUI() {
   toolbar.querySelectorAll(".tool").forEach((t) => t.classList.toggle("active", t.dataset.tool === state.tool));
 }
@@ -2883,7 +2894,7 @@ window.addEventListener("keydown", (e) => {
     deleteSelected();
   }
   const map = { v:"select", r:"rect", o:"ellipse", l:"line", a:"arrow", h:"highlighter", t:"text", n:"number", p:"pen" };
-  if (map[e.key.toLowerCase()]) { state.tool = map[e.key.toLowerCase()]; updateToolUI(); canvas.style.cursor = "crosshair"; }
+  if (map[e.key.toLowerCase()]) { state.tool = map[e.key.toLowerCase()]; updateToolUI(); canvas.style.cursor = "crosshair"; dropSelectedImageForDrawing(); }
   // arrow-key nudge (moves every selected object together)
   if (state.selectedIds.length && ["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.key)) {
     e.preventDefault();
