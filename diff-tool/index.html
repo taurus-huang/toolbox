@@ -323,8 +323,12 @@
   }
 
   .line{
-    display:flex;min-height:20px;position:relative;width:100%;
+    display:flex;height:20px;min-height:20px;position:absolute;left:0;top:0;width:100%;
   }
+  /* Phase 2 (virtual scrolling): each column's line container is as tall as the whole
+     file (height is set from JS = totalHeight) and only the visible rows exist in the DOM,
+     absolutely positioned at their own Y offset inside it. */
+  .pane-scroll > div[id^="lines-"]{position:relative;min-width:100%;}
   .line .num{
     width:46px;flex-shrink:0;text-align:right;padding-right:8px;color:var(--line-num);
     user-select:none;font-size:12px;line-height:20px;background:var(--gutter-bg);
@@ -344,7 +348,7 @@
      any) is rendered in the connector strip instead, positioned at this
      same seam -- see registerActionButtons / renderConnectorButtons. */
   .gap-line{
-    display:flex;align-items:center;height:0;position:relative;width:100%;
+    display:flex;align-items:center;height:0;position:absolute;left:0;top:0;width:100%;
     overflow:visible;
   }
   .gap-line .gap-num{width:46px;flex-shrink:0;align-self:stretch;position:sticky;left:0;z-index:4;}
@@ -379,20 +383,28 @@
   .line.diff-del .num{background:var(--diff-del-border);color:#fff;}
   .line.diff-current{box-shadow:inset 0 0 0 1px var(--accent);}
 
-  /* Current-line highlight: tracks where the caret actually is (separate
-     from .diff-current, which tracks the current diff block for Prev/Next
-     navigation and may be a different row). Uses a translucent inset
-     box-shadow rather than `background` so it paints as an overlay on top
-     of any diff-mod/add/del background already on the row instead of
-     replacing it, and is applied to .num/.content too for the same
-     horizontal-overflow reason as the diff line tints above. */
-  .line.current-line{box-shadow:inset 0 0 0 9999px var(--current-line-bg);}
-  .line.current-line .content{box-shadow:inset 0 0 0 9999px var(--current-line-bg);}
-  .line.current-line .num{box-shadow:inset 0 0 0 9999px var(--current-line-bg);}
-  /* Combine with .diff-current's own box-shadow when both apply to the
-     same row, instead of one overwriting the other. */
-  .line.current-line.diff-current{
-    box-shadow:inset 0 0 0 1px var(--accent), inset 0 0 0 9999px var(--current-line-bg);
+  /* Current-line highlight: Switched to layering a semi-transparent color with background-image,
+     instead of an inset 0 0 0 9999px box-shadow (which creates large paint/compositing costs).
+     The background-image layers on top of the diff background-color and sits after the diff rules, so the precedence is correct. */
+  .line.current-line .content,
+  .line.current-line .num{
+    background-image:linear-gradient(var(--current-line-bg),var(--current-line-bg));
+  }
+
+  /* Phase 3: model-layer (data) selection. Multi-line selections are kept in state.sel, not in the DOM,
+     and painted onto whichever rows exist: with the CSS Custom Highlight API where available,
+     otherwise by tinting the touched rows. While it is active the native caret / selection of the
+     row that merely holds the keyboard focus is hidden. */
+  ::highlight(model-sel){background-color:rgba(59,130,246,.45);}
+  #editor-wrap.model-sel .content{caret-color:transparent;}
+  #editor-wrap.model-sel .content::selection,
+  #editor-wrap.model-sel .content *::selection{background:transparent;}
+  .line.sel-nl .content{
+    background-image:linear-gradient(rgba(59,130,246,.45),rgba(59,130,246,.45));
+    background-repeat:no-repeat;background-size:8px 100%;
+  }
+  .line.sel-fallback .content{
+    background-image:linear-gradient(rgba(59,130,246,.35),rgba(59,130,246,.35));
   }
 
   /* Diff block boundary lines: drawn only on the first/last row of each
@@ -775,6 +787,18 @@
     line-height:1.6;pointer-events:none;
   }
   @media (prefers-reduced-motion:reduce){ .mbtn,.dv-btn{transition:none;} }
+
+  /* ======== Phase 1: CSS containment ========
+     Isolates style recalculation for the toolbar / tab strip / path bar / status bar from the large editor area below. */
+  .toolbar, .tabbar, .pathbar, .statusbar{ contain:layout style; }
+  .editor-wrap{ contain:layout paint style; }
+  .pane{ contain:layout style; }
+  .pane-scroll{ contain:layout paint style; }
+  .gutter, .connector{ contain:layout paint style; }
+  .dir-view{ contain:layout style; }
+  .dv-pathbar{ contain:layout style; }
+  /* Each line computes its own style and layout independently (paint excluded, so the ::before/::after boundary lines and the char-diff outline are not clipped) */
+  .line{ contain:layout style; }
 </style>
 </head>
 <body>
@@ -996,6 +1020,11 @@ const state = {
   // same gap-only block forever. Null whenever the caret is on a genuine
   // line (typed content or a real diff row).
   cursorGapAnchor: null,
+  // Phase 3: model-layer selection (see getModelSelRange). sel = {col, anchor:{lineIdx,charOffset},
+  // focus:{lineIdx,charOffset}} while a selection spans 2+ lines; selAnchor = fixed end of the
+  // current mouse / keyboard selection. Neither refers to DOM nodes, so virtual scrolling cannot break them.
+  sel: null,
+  selAnchor: null,
   // Merge buttons for the current render pass, grouped by which connector
   // strip they belong in -- repopulated by registerActionButtons/
   // pushConnectorButton during renderColumn, drawn by renderConnectorButtons.
@@ -1012,42 +1041,124 @@ function splitLines(text){
 /* ======================================================================
    Diff algorithm: simple LCS-based line diff for two arrays
    ====================================================================== */
-function diffLines(a, b) {
-  const n = a.length, m = b.length;
-  // LCS dp table
-  const dp = Array.from({length:n+1},()=>new Int32Array(m+1));
-  for(let i=n-1;i>=0;i--){
-    for(let j=m-1;j>=0;j--){
-      if(a[i]===b[j]) dp[i][j] = dp[i+1][j+1]+1;
-      else dp[i][j] = Math.max(dp[i+1][j], dp[i][j+1]);
+const MYERS_MAX_D = 4000; // Beyond this edit distance, fall back to "replace the whole block" to avoid a memory blowup
+
+/* Myers O(ND) diff on a[aS..aE) vs b[bS..bE).
+   Returns [{a,b,eq}]; within each diff block, dels always come before adds. */
+function myersMiddle(a, b, aS, aE, bS, bE){
+  const N = aE - aS, M = bE - bS;
+  const ops = [];
+  if(N === 0){ for(let j=0;j<M;j++) ops.push({a:null,b:bS+j,eq:false}); return ops; }
+  if(M === 0){ for(let i=0;i<N;i++) ops.push({a:aS+i,b:null,eq:false}); return ops; }
+
+  // string -> integer id
+  const ids = new Map();
+  const A = new Int32Array(N), B = new Int32Array(M);
+  let nextId = 0;
+  for(let i=0;i<N;i++){
+    const s = a[aS+i]; let id = ids.get(s);
+    if(id === undefined){ id = nextId++; ids.set(s, id); }
+    A[i] = id;
+  }
+  for(let j=0;j<M;j++){
+    const s = b[bS+j]; let id = ids.get(s);
+    if(id === undefined){ id = nextId++; ids.set(s, id); }
+    B[j] = id;
+  }
+
+  const maxD = Math.min(N + M, MYERS_MAX_D);
+  const off = maxD + 1;
+  const V = new Int32Array(2*maxD + 3);
+  const trace = [];
+  let found = -1;
+
+  outer:
+  for(let d=0; d<=maxD; d++){
+    const snap = new Int32Array(d+1); // stores only k=-d,-d+2,...,d
+    trace.push(snap);
+    for(let k=-d; k<=d; k+=2){
+      let x;
+      if(k === -d || (k !== d && V[off+k-1] < V[off+k+1])) x = V[off+k+1];   // down = add
+      else x = V[off+k-1] + 1;                                                 // right = del
+      let y = x - k;
+      while(x < N && y < M && A[x] === B[y]){ x++; y++; }
+      V[off+k] = x;
+      snap[(k+d)>>1] = x;
+      if(x >= N && y >= M){ found = d; break outer; }
     }
   }
-  // build alignment: array of {a:idx|null, b:idx|null, eq:bool}
-  const result = [];
-  let i=0,j=0;
-  while(i<n && j<m){
-    if(a[i]===b[j]){ result.push({a:i,b:j,eq:true}); i++; j++; }
-    else if(dp[i+1][j] >= dp[i][j+1]){ result.push({a:i,b:null,eq:false}); i++; }
-    else { result.push({a:null,b:j,eq:false}); j++; }
-  }
-  while(i<n){ result.push({a:i,b:null,eq:false}); i++; }
-  while(j<m){ result.push({a:null,b:j,eq:false}); j++; }
 
-  // Post-process: merge adjacent del+add pairs into "mod" pairs for nicer alignment
+  if(found < 0){
+    // Diff too large: treat the whole block as a delete followed by an add
+    for(let i=0;i<N;i++) ops.push({a:aS+i,b:null,eq:false});
+    for(let j=0;j<M;j++) ops.push({a:null,b:bS+j,eq:false});
+    return ops;
+  }
+
+  // Backtrack
+  const rev = [];
+  let x = N, y = M;
+  for(let d=found; d>0; d--){
+    const prev = trace[d-1];
+    const k = x - y;
+    let prevK;
+    if(k === -d || (k !== d && prev[(k-1+d-1)>>1] < prev[(k+1+d-1)>>1])) prevK = k+1;
+    else prevK = k-1;
+    const prevX = prev[(prevK+d-1)>>1];
+    const prevY = prevX - prevK;
+    const midX = (prevK === k+1) ? prevX : prevX + 1;
+    const midY = midX - k;
+    while(x > midX && y > midY){ x--; y--; rev.push({a:aS+x,b:bS+y,eq:true}); }
+    if(prevK === k+1) rev.push({a:null,b:bS+prevY,eq:false}); // add
+    else              rev.push({a:aS+prevX,b:null,eq:false}); // del
+    x = prevX; y = prevY;
+  }
+  while(x > 0 && y > 0){ x--; y--; rev.push({a:aS+x,b:bS+y,eq:true}); }
+  rev.reverse();
+
+  // Normalize: in each diff block, "del first, then add" (matches the old LCS output format)
+  let dels = [], adds = [];
+  const flush = ()=>{ for(const o of dels) ops.push(o); for(const o of adds) ops.push(o); dels=[]; adds=[]; };
+  for(const o of rev){
+    if(o.eq){ flush(); ops.push(o); }
+    else if(o.a !== null) dels.push(o);
+    else adds.push(o);
+  }
+  flush();
+  return ops;
+}
+
+function diffLines(a, b) {
+  const n = a.length, m = b.length;
+
+  // 1) Strip the common prefix / suffix
+  let pre = 0;
+  while(pre < n && pre < m && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while(suf < n - pre && suf < m - pre && a[n-1-suf] === b[m-1-suf]) suf++;
+
+  const result = [];
+  for(let i=0;i<pre;i++) result.push({a:i,b:i,eq:true});
+  const aEnd = n - suf, bEnd = m - suf;
+
+  // 2) Use Myers on the middle section
+  const mid = myersMiddle(a, b, pre, aEnd, pre, bEnd);
+  for(let i=0;i<mid.length;i++) result.push(mid[i]);
+
+  for(let k=0;k<suf;k++) result.push({a:aEnd+k,b:bEnd+k,eq:true});
+
+  // 3) Post-process: merge adjacent del+add pairs into "mod" pairs
   const merged = [];
   for(let k=0;k<result.length;k++){
     const cur = result[k];
     if(!cur.eq && cur.a!==null && cur.b===null){
-      // look ahead for a run of adds that could pair
-      // find consecutive del block
       let delStart=k;
       while(k<result.length && !result[k].eq && result[k].a!==null && result[k].b===null) k++;
       const delBlock = result.slice(delStart,k);
-      // consecutive add block right after
       let addStart=k;
       while(k<result.length && !result[k].eq && result[k].a===null && result[k].b!==null) k++;
       const addBlock = result.slice(addStart,k);
-      k--; // adjust outer loop increment
+      k--;
       const len = Math.max(delBlock.length, addBlock.length);
       for(let x=0;x<len;x++){
         const da = x<delBlock.length ? delBlock[x].a : null;
@@ -1412,8 +1523,8 @@ function buildPairBlocks(colA, colB){
    combined list, same as before. */
 function getReferenceBlocksForCol(col){
   if(state.mode !== '3way') return state.diffBlocks;
-  if(col === 'left') return buildPairBlocks('left','mid');
-  if(col === 'right') return buildPairBlocks('mid','right');
+  if(col === 'left') return getPairBlocks('left','mid');
+  if(col === 'right') return getPairBlocks('mid','right');
   return state.diffBlocks;
 }
 
@@ -1424,6 +1535,10 @@ function getReferenceBlocksForCol(col){
 function recompute(opts){
   const keepView = !!(opts && opts.keepView);
   const restoreCaret = opts && opts.restoreCaret;
+
+  // Line indices in a model selection refer to the old text; the rebuild below invalidates them.
+  clearModelSelection();
+  state.selAnchor = null;
 
   // state.cursorRow/cursorCol/cursorGapAnchor are indices into state.rows,
   // which this function is about to rebuild from scratch. Whenever a
@@ -1482,6 +1597,7 @@ function recompute(opts){
         el.scrollLeft = savedScroll[id].left;
       }
     });
+    refreshViewport(false);   // scroll position was restored: paint the rows now in view
     updateGutterViewport();
   } else if(state.diffBlocks.length){
     // If there are diffs, scroll to the first diff by default
@@ -1495,9 +1611,13 @@ function recompute(opts){
   // caret back where it was, so editing doesn't keep bumping the user out
   // of the line they're actively working on.
   if(restoreCaret && restoreCaret.lineIdx !== null && restoreCaret.lineIdx !== undefined){
-    const target = document.querySelector(
-      `.content[data-col="${restoreCaret.col}"][data-line-idx="${restoreCaret.lineIdx}"]`
-    );
+    const caretSel = `.content[data-col="${restoreCaret.col}"][data-line-idx="${restoreCaret.lineIdx}"]`;
+    let target = document.querySelector(caretSel);
+    if(!target){
+      // Virtual scrolling: the line may be outside the rendered window; scroll it in and paint it.
+      revealLineIdx(restoreCaret.col, restoreCaret.lineIdx);
+      target = document.querySelector(caretSel);
+    }
     if(target){
       target.focus({preventScroll:true});
       setCaretCharOffset(target, restoreCaret.offset);
@@ -1594,6 +1714,10 @@ function updateDiffNavButtonStates(){
 function updateCursorPositionDisplay(){
   const posEl = document.getElementById('cursor-pos');
   if(!posEl) return;
+  if(state.sel){   // multi-line model selection: report its moving end
+    posEl.textContent = `${colLabel(state.sel.col)}: Ln ${state.sel.focus.lineIdx+1}, Col ${state.sel.focus.charOffset+1}`;
+    return;
+  }
   const sel = window.getSelection();
   const contentEl = sel && sel.focusNode ? closestContentEl(sel.focusNode) : null;
   if(!contentEl){ posEl.textContent = ''; return; }
@@ -1700,14 +1824,19 @@ function pushConnectorButton(col, action, rowIdx, isGap){
    list, positioning each one at its row's current on-screen y (same
    layout/scroll math renderConnector uses for the diff-link lines) so it
    tracks that row's own pane precisely as it scrolls. */
-function buildConnectorButtonsHtml(list){
+function buildConnectorButtonsHtml(list, viewH){
   let html = '';
+  const tops = {};
   for(const btn of list){
-    const scrollEl = document.getElementById('scroll-' + btn.col);
-    const scrollTop = scrollEl ? scrollEl.scrollTop : 0;
+    if(tops[btn.col] === undefined){
+      const scrollEl = document.getElementById('scroll-' + btn.col);
+      tops[btn.col] = scrollEl ? scrollEl.scrollTop : 0;
+    }
     const rowH = btn.isGap ? 0 : LINE_H; // gap markers sit at a zero-height seam
-    const centerY = offsetForRow(btn.col, btn.rowIdx) - scrollTop + rowH/2;
+    const centerY = offsetForRow(btn.col, btn.rowIdx) - tops[btn.col] + rowH/2;
     const top = centerY - 9; // half of the 18px button height
+    // Virtual scrolling: only buttons whose row is inside the visible area get a DOM node.
+    if(top < -20 || top > viewH + 20) continue;
     const sideCss = btn.side==='left' ? 'left:1px;' : 'right:1px;';
     const isLeft = btn.action==='copy-left';
     const title = isLeft ? 'Merge to left' : 'Merge to right';
@@ -1720,14 +1849,55 @@ function buildConnectorButtonsHtml(list){
 }
 
 /* Redraws both connector strips' merge buttons from the lists registered
-   during the last renderColumn pass. Called from renderConnectors() so it
-   refreshes at exactly the same times as the diff-link SVG lines (full
-   render and every scroll), keeping button position in sync. */
+   while the column layouts were built (rebuildColumnLayouts). Called from
+   renderConnectors() so it refreshes at exactly the same times as the
+   diff-link SVG lines (full render and every painted scroll frame). Only the
+   buttons inside the visible area are written to the DOM. */
 function renderConnectorButtons(){
   const lmEl = document.getElementById('connector-lm-actions');
-  if(lmEl) lmEl.innerHTML = buildConnectorButtonsHtml(state.connectorButtonsLM || []);
+  if(lmEl) lmEl.innerHTML = buildConnectorButtonsHtml(state.connectorButtonsLM || [], lmEl.clientHeight || 4000);
   const mrEl = document.getElementById('connector-mr-actions');
-  if(mrEl) mrEl.innerHTML = state.mode==='3way' ? buildConnectorButtonsHtml(state.connectorButtonsMR || []) : '';
+  if(mrEl) mrEl.innerHTML = state.mode==='3way' ? buildConnectorButtonsHtml(state.connectorButtonsMR || [], mrEl.clientHeight || 4000) : '';
+}
+
+/* ======================================================================
+   Phase 2: virtual scrolling core
+   - layouts (offsets / totalHeight / items) are built once per render()
+   - only rows inside the scroll window (+/- VS_BUFFER_LINES) live in the DOM
+   ====================================================================== */
+const VS_BUFFER_LINES = 20;
+let layoutVersion = 0;
+let pairBlocksCache = {};
+const paintState = { left:null, mid:null, right:null }; // {a,b,ver}: item index range currently in the DOM
+let paintRaf = null;
+
+/* Pair blocks only change when rows change (render()), so they are cached
+   instead of being rebuilt on every scroll frame. */
+function getPairBlocks(a, b){
+  const k = a + '|' + b;
+  return pairBlocksCache[k] || (pairBlocksCache[k] = buildPairBlocks(a, b));
+}
+
+function activeCols(){
+  return state.mode==='3way' ? ['left','mid','right'] : ['left','right'];
+}
+
+/* Paint the visible window of every active column. force=true rebuilds the
+   window from scratch (needed when highlight state changed); otherwise it is
+   a no-op for columns whose window did not move. */
+function refreshViewport(force){
+  activeCols().forEach(col => renderColumn(col, !!force));
+}
+
+/* rAF-throttled repaint used by scroll events. Also redraws the connector
+   lines / merge buttons / minimap viewport from the final scroll positions. */
+function schedulePaint(){
+  if(paintRaf !== null) return;
+  paintRaf = requestAnimationFrame(()=>{
+    paintRaf = null;
+    refreshViewport(false);
+    updateGutterViewport();
+  });
 }
 
 function render(){
@@ -1741,31 +1911,65 @@ function render(){
   document.getElementById('swapcell-mid-right').classList.toggle('hidden', mode!=='3way');
   document.getElementById('swapcell-left-right-2way').classList.toggle('hidden', mode==='3way');
 
-  state.connectorButtonsLM = [];
-  state.connectorButtonsMR = [];
-  renderColumn('left');
-  if(mode==='3way') renderColumn('mid');
-  renderColumn('right');
-  equalizeColumnWidths();
-  rebuildColumnLayouts();
+  pairBlocksCache = {};
+  layoutVersion++;
+  rebuildColumnLayouts();     // 1) offsets, totalHeight, render items, merge-button list (whole file, no DOM)
+  equalizeColumnWidths();     // 2) container widths (estimated from the data, no DOM measuring)
+  refreshViewport(true);      // 3) DOM for the visible window only
   renderGutters();
 }
 
-/* Rows only need to be as wide as their own text, so a short line's diff
-   background would otherwise stop short of the real scroll extent whenever
-   some other line in the file is longer. Force every column's row container
-   to the widest line's natural width so each row (via width:100% on
-   .line/.gap-line) stretches its highlight that far too. Re-run this on
-   window resize too, or a width measured before a resize could linger and
-   force a scrollbar that's no longer actually needed. */
+/* ---- column width estimation (replaces measuring a fully rendered DOM) ---- */
+let charWidthCache = 0;
+function getCharWidth(){
+  if(charWidthCache) return charWidthCache;
+  let w = 0;
+  try{
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = '13px Consolas,"Courier New",monospace';
+    w = ctx.measureText('M').width;
+  }catch(e){ /* ignore */ }
+  charWidthCache = w > 0 ? w : 7.8;
+  return charWidthCache;
+}
+function estimateLineWidth(str, cw){
+  let w = 0;
+  for(let i=0;i<str.length;i++){
+    const c = str.charCodeAt(i);
+    w += c===9 ? cw*8 : (c>0x2E7F ? 13.5 : cw);   // tab / wide (CJK) / narrow
+  }
+  return w;
+}
+/* Widest line of the column in px: 46px number gutter + 16px content padding + text. */
+function computeColumnContentWidth(col){
+  const lines = state.cols[col].lines;
+  const cw = getCharWidth();
+  let best = 0;
+  for(let i=0;i<lines.length;i++){
+    const str = lines[i];
+    const len = str.length;
+    if(len===0) continue;
+    // a line without tabs can't be wider than len * 14px, skip it cheaply when it can't beat the best
+    if(len*14 < best && str.indexOf('\t')===-1) continue;
+    const w = estimateLineWidth(str, cw);
+    if(w > best) best = w;
+  }
+  return Math.ceil(46 + 16 + best + 2);
+}
+/* Each row only needs to be as wide as its own text, so a short line's diff
+   background would stop short of the real scroll extent whenever another
+   line is longer. Force every column's container to the widest line's width
+   so every row (width:100%) stretches its highlight that far. The estimate is
+   cached per layout; renderColumn() can still grow it from rows it actually
+   paints if the real glyphs turn out wider than the estimate. */
 function equalizeColumnWidths(){
-  const cols = state.mode==='3way' ? ['left','mid','right'] : ['left','right'];
-  cols.forEach(col=>{
+  activeCols().forEach(col=>{
     const container = document.getElementById('lines-' + col);
-    if(!container) return;
-    container.style.width = ''; // clear any previously forced width before measuring
-    const w = container.scrollWidth;
-    container.style.width = w + 'px';
+    const layout = state.colLayout && state.colLayout[col];
+    if(!container || !layout) return;
+    if(layout.estWidth === undefined) layout.estWidth = computeColumnContentWidth(col);
+    layout.width = Math.max(layout.estWidth, layout.width || 0);
+    container.style.width = layout.width + 'px';
   });
 }
 
@@ -1775,34 +1979,165 @@ function equalizeColumnWidths(){
    index into that column's actual pixel offset (and back), so scrolling
    can keep the same diff position aligned across panes despite the
    differing heights. */
-function computeColumnLayout(col){
-  const n = state.rows.length;
+function computeColumnLayout(col, withItems){
+  const rows = state.rows;
+  const n = rows.length;
   const offsets = new Array(n);
   let y = 0, i = 0;
   while(i < n){
-    const cell = state.rows[i][col];
+    const cell = rows[i][col];
     if(cell){
       offsets[i] = y;
       y += LINE_H;
       i++;
     } else {
       const gapTop = y;
-      while(i < n && !state.rows[i][col]){
+      while(i < n && !rows[i][col]){
         offsets[i] = gapTop;
         i++;
       }
       y += GAP_H;
     }
   }
-  return { offsets, totalHeight: y };
+  const layout = { offsets, totalHeight: y, items: [], lineItemByIdx: [], width: 0, ver: layoutVersion };
+  if(withItems) buildColumnItems(col, layout);
+  return layout;
 }
 
-function rebuildColumnLayouts(){
-  state.colLayout = {
-    left: computeColumnLayout('left'),
-    mid: computeColumnLayout('mid'),
-    right: computeColumnLayout('right'),
+/* Pre-computes, for one column, everything renderColumn() needs to draw any
+   row without looking at the rest of the file:
+     items[k] = {k:'l', y, row, idx, status, base}      a real line  (base = static css classes)
+              | {k:'g', y, type, rowFrom, rowTo, ...}   a collapsed add/del gap marker
+   plus layout.lineItemByIdx[fileLineIdx] = k, and the merge-button list for
+   the connector strips (state.connectorButtonsLM/MR). The line's inner HTML
+   (the expensive intra-line char diff) is NOT built here: it is generated
+   lazily the first time the row scrolls into view and cached on the item.
+   Same grouping / merge-button rules as the old full renderColumn() pass. */
+function buildColumnItems(col, layout){
+  const rows = state.rows;
+  const offsets = layout.offsets;
+  const items = layout.items;
+  const hasLeftPane = (col!=='left');
+  const hasRightPane = (col!=='right');
+
+  const blockStartRows = new Set();
+  const blockEndRows = new Set();
+  {
+    const statusAt = i => {
+      const r = rows[i];
+      return (r && r._cls) ? r._cls[col] : 'equal';
+    };
+    const isGapNeighbor = i => !!(rows[i] && !rows[i][col]);
+    for(let i=0;i<rows.length;i++){
+      const st = statusAt(i);
+      if(st==='equal') continue;
+      if(!rows[i][col]) continue;
+      const tk = segToken(i, col);
+      if(segToken(i-1, col) !== tk && !isGapNeighbor(i-1)) blockStartRows.add(i);
+      if(segToken(i+1, col) !== tk && !isGapNeighbor(i+1)) blockEndRows.add(i);
+    }
+  }
+
+  let pendingGap = null;
+  let shownButtonForRun = false;
+  let lastRunStatus = null;
+  const flushGap = () => {
+    if(!pendingGap) return;
+    if(pendingGap.showButton){
+      let effHasLeftPane = hasLeftPane;
+      let effHasRightPane = hasRightPane;
+      if(col==='mid'){
+        if(!pendingGap.leftHasContent) effHasLeftPane = false;
+        if(!pendingGap.rightHasContent) effHasRightPane = false;
+      }
+      registerActionButtons(pendingGap.rowIdx, col, effHasLeftPane, effHasRightPane, true);
+    }
+    items.push({
+      k:'g', y: offsets[pendingGap.rowIdx], type: pendingGap.type,
+      rowFrom: pendingGap.rowIdx, rowTo: pendingGap.rowTo,
+      blockStart: pendingGap.blockStart, blockEnd: pendingGap.blockEnd
+    });
+    pendingGap = null;
   };
+
+  for(let i=0;i<rows.length;i++){
+    const row = rows[i];
+    const cell = row[col];
+    const cls = row._cls;
+    const status = cls ? cls[col] : 'equal';
+    const token = segToken(i, col);
+    const inDiffRun = !!(cls && cls.anyDiff);
+
+    if(!inDiffRun){
+      shownButtonForRun = false;
+      lastRunStatus = null;
+    }
+
+    if(!cell){
+      if(status==='add' || status==='del' || status==='mod'){
+        if(pendingGap && pendingGap.token !== token) flushGap();
+        if(!pendingGap){
+          if(token !== lastRunStatus) shownButtonForRun = false;
+          pendingGap = {type:status, rowIdx:i, rowTo:i, leftHasContent:false, rightHasContent:false, showButton: !shownButtonForRun, blockStart:false, blockEnd:false, token};
+          if(pendingGap.showButton) shownButtonForRun = true;
+        } else {
+          pendingGap.type = status;
+        }
+        lastRunStatus = token;
+        pendingGap.rowTo = i;
+        if(row.left) pendingGap.leftHasContent = true;
+        if(row.right) pendingGap.rightHasContent = true;
+        if(blockStartRows.has(i)) pendingGap.blockStart = true;
+        if(blockEndRows.has(i)) pendingGap.blockEnd = true;
+      }
+      continue;
+    }
+
+    flushGap();
+
+    let base = 'line';
+    if(status==='mod') base += ' diff-mod';
+    else if(status==='add') base += ' diff-add';
+    else if(status==='del') base += ' diff-del';
+    if(blockStartRows.has(i)) base += ' diff-block-start';
+    if(blockEndRows.has(i)) base += ' diff-block-end';
+
+    if(cls && cls.anyDiff && status !== 'equal'){
+      if(token !== lastRunStatus) shownButtonForRun = false;
+      if(!shownButtonForRun){
+        let effHasLeftPane = hasLeftPane;
+        let effHasRightPane = hasRightPane;
+        if(col==='mid'){
+          if(cls.left==='equal') effHasLeftPane = false;
+          if(cls.right==='equal') effHasRightPane = false;
+        }
+        registerActionButtons(i, col, effHasLeftPane, effHasRightPane, false);
+        shownButtonForRun = true;
+      }
+      lastRunStatus = token;
+    }
+
+    layout.lineItemByIdx[cell.idx] = items.length;
+    items.push({ k:'l', y: offsets[i], row:i, idx:cell.idx, status, base });
+  }
+  flushGap();
+}
+
+/* Rebuilds every column's layout (offsets / items) and the connector merge-button
+   lists. Whole-file work, no DOM rows. Also sizes each column container to its
+   total height so the pane scrollbar matches the full file. Called from render()
+   only: window resizes and scrolling never need it. */
+function rebuildColumnLayouts(){
+  state.connectorButtonsLM = [];
+  state.connectorButtonsMR = [];
+  const act = activeCols();
+  state.colLayout = {};
+  ['left','mid','right'].forEach(col=>{
+    const layout = computeColumnLayout(col, act.indexOf(col) !== -1);
+    state.colLayout[col] = layout;
+    const container = document.getElementById('lines-' + col);
+    if(container) container.style.height = layout.totalHeight + 'px';
+  });
 }
 
 function offsetForRow(col, rowIdx){
@@ -1835,228 +2170,179 @@ function rowBottomOffset(col, rowIdx){
   return layout.totalHeight;
 }
 
-function renderColumn(col){
-  const container = document.getElementById('lines-' + col);
+/* First / last item whose y falls within [y, ...] / [..., y] (items are sorted by y). */
+function firstItemAtOrAfter(items, y){
+  let lo = 0, hi = items.length;
+  while(lo < hi){ const m = (lo+hi)>>1; if(items[m].y < y) lo = m+1; else hi = m; }
+  return lo;
+}
+function lastItemAtOrBefore(items, y){
+  let lo = 0, hi = items.length;
+  while(lo < hi){ const m = (lo+hi)>>1; if(items[m].y <= y) lo = m+1; else hi = m; }
+  return lo - 1;
+}
+
+/* Inner HTML of one real line (with the intra-line char diff for 'mod' lines). Only ever
+   called for rows that are about to be painted. */
+function lineContentHtmlFor(col, rowIdx, status){
+  const row = state.rows[rowIdx];
+  const cell = row[col];
   const colData = state.cols[col];
   const mode = state.mode;
-  let html = '';
-  const hasLeftPane = (col!=='left'); // is there a pane to the left of this one
-  const hasRightPane = (col!=='right'); // is there a pane to the right of this one
-
-  // Row indices that are the first/last row of a contiguous same-status
-  // "segment" for THIS column specifically (mirrors findSegmentForRow),
-  // used to draw a colored boundary line only at the top/bottom edge of
-  // each diff area. state.diffBlocks groups rows by whether ANY column
-  // differs, so a single diffBlock can still contain more than one of
-  // these segments back-to-back for a given column (e.g. a "modified"
-  // line immediately followed by a "deleted" line) -- each such internal
-  // transition needs its own boundary line too, not just the outer edges
-  // of the whole enclosing block.
-  //
-  // A boundary line is only drawn on a REAL (non-gap) row when the
-  // neighboring segment is ALSO a real row of a different type -- there's
-  // room there for both rows' own lines to show side by side (e.g. a
-  // yellow line under the "modified" row and a green line above the
-  // following "added" row). When the neighboring segment is instead a
-  // collapsed zero-height gap marker, there's no room for a second line
-  // right at that seam, so the row's own line is skipped there and the
-  // gap marker's own colored line (always drawn regardless of position)
-  // is left as the sole boundary indicator.
-  const blockStartRows = new Set();
-  const blockEndRows = new Set();
-  {
-    const rows = state.rows;
-    const statusAt = i => {
-      const r = rows[i];
-      return (r && r._cls) ? r._cls[col] : 'equal';
-    };
-    const isGapNeighbor = i => !!(rows[i] && !rows[i][col]);
-    for(let i=0;i<rows.length;i++){
-      const s = statusAt(i);
-      if(s==='equal') continue;
-      if(!rows[i][col]) continue; // this row itself is a gap marker, handled by its own unconditional colored line
-      const tk = segToken(i, col);
-      if(segToken(i-1, col) !== tk && !isGapNeighbor(i-1)) blockStartRows.add(i);
-      if(segToken(i+1, col) !== tk && !isGapNeighbor(i+1)) blockEndRows.add(i);
+  if(status==='mod'){
+    let otherCol = null;
+    if(col==='left') otherCol = mode==='3way' ? 'mid' : 'right';
+    else if(col==='right') otherCol = mode==='3way' ? 'mid' : 'left';
+    else if(col==='mid'){
+      const midText = colData.lines[cell.idx];
+      const rightCell = row.right, leftCell = row.left;
+      const rightText = rightCell ? state.cols.right.lines[rightCell.idx] : undefined;
+      const leftText = leftCell ? state.cols.left.lines[leftCell.idx] : undefined;
+      if(rightText !== undefined && rightText !== midText) otherCol = 'right';
+      else if(leftText !== undefined && leftText !== midText) otherCol = 'left';
+      else otherCol = 'right';
+    }
+    const otherCell = otherCol ? row[otherCol] : null;
+    if(otherCell && state.cols[otherCol].lines[otherCell.idx] !== undefined){
+      const otherText = state.cols[otherCol].lines[otherCell.idx];
+      const side = (col==='left' || (col==='mid' && otherCol==='right')) ? 'del' : 'ins';
+      return lineHtmlWithDiff(colData.lines[cell.idx], otherText, side);
     }
   }
+  return lineHtml(colData.lines[cell.idx]);
+}
 
-  // Consecutive gap rows (add/del, or mod when merged with a bordering
-  // add/del by unifyModAdjacentDiffs) for this column collapse into a
-  // single thin marker line rendered between the two real lines that
-  // surround them, instead of one blank numbered row per gap.
-  let pendingGap = null; // {type:'add'|'del'|'mod', current:boolean, rowIdx:number, leftHasContent:boolean, rightHasContent:boolean, showButton:boolean, blockStart:boolean, blockEnd:boolean}
-  // Only show one merge/delete button set per contiguous same-type diff
-  // segment. A single overall diffBlock can still contain more than one of
-  // these segments back-to-back (e.g. a "modified" line immediately
-  // followed by a "deleted" line, both part of the same contiguous
-  // anyDiff run) -- lastRunStatus lets us notice that type change and
-  // start a fresh button set for it, instead of only ever showing one
-  // button set for the whole block.
-  let shownButtonForRun = false;
-  let lastRunStatus = null;
-  const flushGap = () => {
-    if(!pendingGap) return;
-    const typeCls = pendingGap.type==='add' ? 'diff-add' : pendingGap.type==='del' ? 'diff-del' : 'diff-mod';
-    const curCls = pendingGap.current ? ' gap-current' : '';
-    const edgeCls = (pendingGap.blockStart ? ' diff-block-start' : '') + (pendingGap.blockEnd ? ' diff-block-end' : '');
-    const label = pendingGap.type==='add' ? 'Content added here' : pendingGap.type==='del' ? 'Content deleted here' : 'Content changed here';
-    if(pendingGap.showButton){
-      let effHasLeftPane = hasLeftPane;
-      let effHasRightPane = hasRightPane;
-      if(col==='mid'){
-        // Mid has no content here. If left is equally absent, there's nothing
-        // to merge to/from left; same logic for right.
-        if(!pendingGap.leftHasContent) effHasLeftPane = false;
-        if(!pendingGap.rightHasContent) effHasRightPane = false;
-      }
-      registerActionButtons(pendingGap.rowIdx, col, effHasLeftPane, effHasRightPane, true);
+/* HTML of one item (absolute-positioned). The state that changes without a re-diff
+   (current diff highlight, caret line) is applied here at paint time. */
+function itemHtml(col, it, k, curStart){
+  if(it.k === 'g'){
+    const typeCls = it.type==='add' ? 'diff-add' : it.type==='del' ? 'diff-del' : 'diff-mod';
+    let cur = false;
+    if(curStart >= it.rowFrom && curStart <= it.rowTo){
+      const r = state.rows[curStart];
+      const st = r && r._cls ? r._cls[col] : 'equal';
+      cur = !r[col] && (st==='add' || st==='del' || st==='mod');
     }
-    html += `<div class="gap-line ${typeCls}${curCls}${edgeCls}" title="${label}">`
-          + `<div class="gap-num"></div>`
-          + `<div class="gap-bar-wrap"><div class="gap-bar"></div></div>`
-          + `</div>`;
-    pendingGap = null;
-  };
+    const curCls = cur ? ' gap-current' : '';
+    const edgeCls = (it.blockStart ? ' diff-block-start' : '') + (it.blockEnd ? ' diff-block-end' : '');
+    const label = it.type==='add' ? 'Content added here' : it.type==='del' ? 'Content deleted here' : 'Content changed here';
+    return `<div class="gap-line ${typeCls}${curCls}${edgeCls}" data-it="${k}" style="top:${it.y}px" title="${label}">`
+         + `<div class="gap-num"></div>`
+         + `<div class="gap-bar-wrap"><div class="gap-bar"></div></div>`
+         + `</div>`;
+  }
+  let cls = it.base;
+  if(it.row === curStart && it.status !== 'equal') cls += ' diff-current';
+  if(it.row === state.cursorRow && col === state.cursorCol) cls += ' current-line';
+  if(it.html === undefined) it.html = lineContentHtmlFor(col, it.row, it.status);
+  return `<div class="${cls}" data-it="${k}" data-row="${it.row}" data-col="${col}" style="top:${it.y}px">`
+       + `<div class="num">${it.idx+1}</div>`
+       + `<div class="content" contenteditable="true" spellcheck="false" data-row="${it.row}" data-col="${col}" data-line-idx="${it.idx}">${it.html}</div>`
+       + `</div>`;
+}
 
-  for(let i=0;i<state.rows.length;i++){
-    const row = state.rows[i];
-    const cell = row[col];
-    const cls = row._cls;
-    const status = cls ? cls[col] : 'equal';
-    const token = segToken(i, col);
-    // "Current diff" navigation highlight: only meaningful on a column that
-    // actually differs at this row. state.diffBlocks groups rows where ANY
-    // column differs, so a block's start row can still be 'equal' for a
-    // given column (e.g. the right column when only left/mid changed) --
-    // marking that column's line as the "current diff" too would draw the
-    // highlight on unrelated, unchanged content. Restrict it to columns
-    // whose own status here isn't 'equal', mirroring how blockStartRows/
-    // blockEndRows above already scope themselves per column.
-    const isCurrent = (i===state.diffBlocks[state.currentDiffIndex]?.start) && status !== 'equal';
-    const inDiffRun = !!(cls && cls.anyDiff);
+function rangeHtml(col, layout, from, to, curStart){
+  const parts = [];
+  for(let k=from;k<=to;k++) parts.push(itemHtml(col, layout.items[k], k, curStart));
+  return parts.join('');
+}
 
-    if(!inDiffRun){
-      // Left the current diff block (back to an unchanged row); the next
-      // diff block encountered should get its own button set.
-      shownButtonForRun = false;
-      lastRunStatus = null;
-    }
+/* Paints only the rows inside the column's scroll window (+/- VS_BUFFER_LINES) into
+   #lines-<col>. Rows keep their absolute Y offset, so nothing moves when rows are added or
+   removed. Without `force` the DOM is updated incrementally (rows leaving the window are
+   removed, rows entering it are inserted) so the focused / being-edited line survives a scroll. */
+function renderColumn(col, force){
+  const container = document.getElementById('lines-' + col);
+  const scrollEl = document.getElementById('scroll-' + col);
+  const layout = state.colLayout && state.colLayout[col];
+  if(!container || !scrollEl || !layout || !layout.items) return;
+  const items = layout.items;
 
-    if(!cell){
-      // Gap row: accumulate into the pending marker instead of rendering a blank line
-      if(status==='add' || status==='del' || status==='mod'){
-        if(pendingGap && pendingGap.token !== token) flushGap();   // a different diff starts here
-        if(!pendingGap){
-          if(token !== lastRunStatus){
-            // Type changed since the last segment (e.g. right after a
-            // "modified" real line) -- this gap starts a new visual
-            // segment of its own and should get its own button set.
-            shownButtonForRun = false;
-          }
-          pendingGap = {type:status, current:false, rowIdx:i, leftHasContent:false, rightHasContent:false, showButton: !shownButtonForRun, blockStart:false, blockEnd:false, token};
-          if(pendingGap.showButton) shownButtonForRun = true;
-        } else {
-          pendingGap.type = status;
-        }
-        lastRunStatus = token;
-        if(isCurrent) pendingGap.current = true;
-        if(row.left) pendingGap.leftHasContent = true;
-        if(row.right) pendingGap.rightHasContent = true;
-        if(blockStartRows.has(i)) pendingGap.blockStart = true;
-        if(blockEndRows.has(i)) pendingGap.blockEnd = true;
-      }
-      continue;
-    }
+  const viewH = scrollEl.clientHeight || 800;   // 0 while the pane is hidden (e.g. Directory Compare)
+  const top = scrollEl.scrollTop;
+  const pad = VS_BUFFER_LINES * LINE_H;
+  const a = firstItemAtOrAfter(items, top - pad);
+  const b = lastItemAtOrBefore(items, top + viewH + pad);
 
-    // Real line present: flush any pending gap marker right before it
-    flushGap();
+  const prev = paintState[col];
+  if(!force && prev && prev.ver === layout.ver && prev.a === a && prev.b === b) return;
 
-    let lineClasses = 'line';
-    let lineNum = '';
-    let content = '';
-    let editable = 'false';
+  const curBlock = state.diffBlocks[state.currentDiffIndex];
+  const curStart = curBlock ? curBlock.start : -1;
 
-    lineNum = (cell.idx+1).toString();
-    editable = 'true';
-    if(status==='mod'){
-      lineClasses += ' diff-mod';
-      // find the paired column for intra-line char diff
-      let otherCol = null;
-      if(col==='left') otherCol = mode==='3way' ? 'mid' : 'right';
-      else if(col==='right') otherCol = mode==='3way' ? 'mid' : 'left';
-      else if(col==='mid'){
-        // Mid is the base: compare against whichever side actually differs from it
-        const midText = colData.lines[cell.idx];
-        const rightCell = row.right, leftCell = row.left;
-        const rightText = rightCell ? state.cols.right.lines[rightCell.idx] : undefined;
-        const leftText = leftCell ? state.cols.left.lines[leftCell.idx] : undefined;
-        if(rightText !== undefined && rightText !== midText) otherCol = 'right';
-        else if(leftText !== undefined && leftText !== midText) otherCol = 'left';
-        else otherCol = 'right';
-      }
-      const otherCell = otherCol ? row[otherCol] : null;
-      if(otherCell && state.cols[otherCol].lines[otherCell.idx] !== undefined){
-        const otherText = state.cols[otherCol].lines[otherCell.idx];
-        const side = (col==='left' || (col==='mid' && otherCol==='right')) ? 'del' : 'ins';
-        content = lineHtmlWithDiff(colData.lines[cell.idx], otherText, side);
+  let fresh = [];
+  if(force || !prev || prev.ver !== layout.ver){
+    container.innerHTML = b >= a ? rangeHtml(col, layout, a, b, curStart) : '';
+    fresh = Array.from(container.children);
+  } else {
+    const active = document.activeElement;
+    const present = new Set();
+    for(const el of Array.from(container.children)){
+      const k = +el.dataset.it;
+      if(k < a || k > b){
+        // keep the line that has focus or holds typing that was not committed yet
+        const last = el.lastElementChild;
+        const keep = el.contains(active) || (last && last.dataset && last.dataset.dirty === '1');
+        if(!keep){ container.removeChild(el); continue; }
       } else {
-        content = lineHtml(colData.lines[cell.idx]);
+        present.add(k);
       }
-    } else {
-      content = lineHtml(colData.lines[cell.idx]);
-      if(status==='add') lineClasses += ' diff-add';
-      else if(status==='del') lineClasses += ' diff-del';
     }
-
-    if(isCurrent){
-      lineClasses += ' diff-current';
+    const insertRun = (from, to) => {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = rangeHtml(col, layout, from, to, curStart);
+      const frag = tpl.content;
+      fresh.push(...Array.from(frag.children));
+      let ref = null;
+      for(const el of container.children){ if(+el.dataset.it > to){ ref = el; break; } }
+      container.insertBefore(frag, ref);
+    };
+    let runStart = -1;
+    for(let k=a;k<=b+1;k++){
+      const missing = k <= b && !present.has(k);
+      if(missing && runStart < 0) runStart = k;
+      else if(!missing && runStart >= 0){ insertRun(runStart, k-1); runStart = -1; }
     }
-
-    if(i===state.cursorRow && col===state.cursorCol){
-      lineClasses += ' current-line';
-    }
-
-    if(blockStartRows.has(i)) lineClasses += ' diff-block-start';
-    if(blockEndRows.has(i)) lineClasses += ' diff-block-end';
-
-    // Only this column's OWN status matters here: cls.anyDiff just means
-    // *some* column in this row differs, which for a 3-way row can be true
-    // even while THIS column's content is identical to the mid/base value
-    // (e.g. left===mid but right differs from mid). Gating on cls.anyDiff
-    // alone used to show a merge/delete button on a line that has no visual
-    // diff marker at all -- a no-op "merge" and a delete button with
-    // nothing distinguishing it as part of the diff. Requiring
-    // status!=='equal' too means a column only gets a button on rows where
-    // it genuinely has something to merge or delete.
-    if(cls && cls.anyDiff && status !== 'equal'){
-      if(token !== lastRunStatus){
-        // Type changed since the last segment (e.g. this "modified" line
-        // comes right after a "deleted" gap) -- it starts a new visual
-        // segment of its own and should get its own button set.
-        shownButtonForRun = false;
-      }
-      if(!shownButtonForRun){
-        let effHasLeftPane = hasLeftPane;
-        let effHasRightPane = hasRightPane;
-        if(col==='mid'){
-          if(cls.left==='equal') effHasLeftPane = false;
-          if(cls.right==='equal') effHasRightPane = false;
-        }
-        registerActionButtons(i, col, effHasLeftPane, effHasRightPane, false);
-        shownButtonForRun = true;
-      }
-      lastRunStatus = token;
-    }
-
-    html += `<div class="${lineClasses}" data-row="${i}" data-col="${col}">`
-          + `<div class="num">${lineNum}</div>`
-          + `<div class="content" contenteditable="${editable}" spellcheck="false" data-row="${i}" data-col="${col}" data-line-idx="${cell.idx}">${content}</div>`
-          + `</div>`;
   }
-  // Trailing gap at the very end of the file (e.g. deleted/added last lines)
-  flushGap();
-  container.innerHTML = html;
+  paintState[col] = { a, b, ver: layout.ver };
+
+  // If the real glyphs are wider than the data-based estimate, widen the container.
+  let need = 0;
+  for(const el of fresh){
+    if(!el.classList || !el.classList.contains('line')) continue;
+    const c = el.lastElementChild;
+    if(c && c.scrollWidth > c.clientWidth + 1) need = Math.max(need, 46 + c.scrollWidth);
+  }
+  if(need > (layout.width || 0)){
+    layout.width = need;
+    container.style.width = need + 'px';
+  }
+
+  // Phase 3: rows were created / recycled -- repaint the model selection on the rows that exist now.
+  if(state.sel && state.sel.col === col){
+    paintModelSelection();
+    // A forced repaint (resize, re-layout) can drop the focused row; keep key events flowing.
+    const ae = document.activeElement;
+    if(!ae || ae === document.body) syncNativeSelectionForModel();
+  }
+}
+
+/* Scroll `col` just enough that vertical position y is inside its viewport, then paint it. */
+function revealY(col, y){
+  const scrollEl = document.getElementById('scroll-' + col);
+  if(!scrollEl) return;
+  const top = scrollEl.scrollTop, h = scrollEl.clientHeight;
+  if(y < top || y + LINE_H > top + h){
+    scrollEl.scrollTop = Math.max(0, y - h/2 + LINE_H/2);
+  }
+  renderColumn(col, false);
+}
+function revealLineIdx(col, lineIdx){
+  const layout = state.colLayout && state.colLayout[col];
+  if(!layout) return;
+  const k = layout.lineItemByIdx[lineIdx];
+  if(k === undefined) return;
+  revealY(col, layout.items[k].y);
 }
 
 /* Render the gutter markers at the outer left/right edges, showing whole-file diff overview */
@@ -2220,7 +2506,7 @@ function renderOneGutter(trackId, colA, colB, ownCol){
   const gutterH = gutterEl.offsetHeight || 400;
 
   let html = '';
-  const blocks = buildPairBlocks(colA, colB);
+  const blocks = getPairBlocks(colA, colB);
   for(const block of blocks){
     // Map this block's real pixel span in ownCol's own layout -> gutter pixel (proportional)
     const topPx = offsetForRow(ownCol, block.start);
@@ -2254,7 +2540,7 @@ function renderConnector(svgId, leftPaneCol, rightPaneCol, baseCol){
   const h = wrapper.clientHeight || 400;
 
   const otherCol = baseCol===leftPaneCol ? rightPaneCol : leftPaneCol;
-  const blocks = buildPairBlocks(baseCol, otherCol);
+  const blocks = getPairBlocks(baseCol, otherCol);
 
   const scrollLeftEl = document.getElementById('scroll-' + leftPaneCol);
   const scrollRightEl = document.getElementById('scroll-' + rightPaneCol);
@@ -2341,7 +2627,7 @@ function updateDiffCounter(){
   updateDiffNavButtonStates();
 }
 
-function scrollToRow(rowIdx){
+function scrollToRow(rowIdx, force){
   const scrollers = state.mode==='3way'
     ? [['scroll-left','left'],['scroll-mid','mid'],['scroll-right','right']]
     : [['scroll-left','left'],['scroll-right','right']];
@@ -2351,6 +2637,9 @@ function scrollToRow(rowIdx){
     const center = targetTop - el.clientHeight/2 + LINE_H/2;
     el.scrollTop = Math.max(0, center);
   }
+  // Virtual scrolling: paint the target region right away (do not wait for the scroll event),
+  // so a following focusCursorAt() finds its line in the DOM.
+  refreshViewport(!!force);
   updateGutterViewport();
 }
 
@@ -2417,7 +2706,13 @@ function getCursorPosition(){
 /* Move the actual editing caret into the given row/column's line, if it
    has real (non-gap) content there. */
 function focusCursorAt(row, col){
-  const el = document.querySelector(`.content[data-row="${row}"][data-col="${col}"]`);
+  const sel0 = `.content[data-row="${row}"][data-col="${col}"]`;
+  let el = document.querySelector(sel0);
+  if(!el && state.rows[row] && state.rows[row][col]){
+    // Virtual scrolling: the row is outside the painted window; scroll it in and paint it first.
+    revealY(col, offsetForRow(col, row));
+    el = document.querySelector(sel0);
+  }
   if(!el) return;
   el.focus({preventScroll:true});
   const sel = window.getSelection();
@@ -2511,13 +2806,12 @@ function goToDiff(target){
     gapAnchor = refBlock.start;
   }
 
-  render();
+  // Virtual scrolling: update scrollTop and paint that region first, then focus the line.
   if(!isBlockFullyVisible(refBlock)){
-    scrollToRow(focusRow);
+    scrollToRow(focusRow, true);
   } else {
-    // Already fully in view: leave the scroll position alone, but the
-    // gutter's "current viewport" indicator still needs to reflect this
-    // render pass.
+    // Already fully in view: keep the scroll position, only repaint for the new current-diff highlight.
+    refreshViewport(true);
     updateGutterViewport();
   }
   focusCursorAt(focusRow, focusCol);
@@ -2670,18 +2964,283 @@ function deleteBlock(rowIdx, col){
    Editing: sync contenteditable back into state.cols[col].text
    ====================================================================== */
 
-function commitColumnEdits(col){
-  const container = document.getElementById('lines-'+col);
-  // Only collect text from non-empty elements that actually map back to an original file line
-  const lineEls = container.querySelectorAll('.line:not(.empty) .content[contenteditable="true"]');
-  const newLines = [];
-  lineEls.forEach(el=>{ 
-    // Read via textContent, and strip any stray \r or layout-affecting special characters
-    newLines.push(el.textContent.replace(/\r/g, '')); 
+/* ======================================================================
+   Phase 3 -- model-layer helpers (virtual-scroll safe)
+   Only a window of rows exists in the DOM, so nothing below may assume
+   that every line has an element: the file content is always read from /
+   written to state.cols[col].lines, and the DOM is only consulted for the
+   few rows that hold typing which is not committed yet (data-dirty="1").
+   ====================================================================== */
+
+/* The painted .content element of file line `lineIdx` in `col`, or null when that line is
+   currently outside the virtual-scroll window. */
+function contentElFor(col, lineIdx){
+  return document.querySelector(`#lines-${col} .content[data-line-idx="${lineIdx}"]`);
+}
+
+/* Copy typing that has not been committed yet (rows flagged data-dirty by onContentInput) into
+   state.cols[col].lines, at the index given by each row's data-line-idx. Every other line is
+   already current in the array, whether or not it is in the DOM. Returns true if anything changed. */
+function syncDirtyLines(col){
+  const lines = state.cols[col].lines;
+  let changed = false;
+  document.querySelectorAll(`#lines-${col} .content[data-dirty="1"]`).forEach(el=>{
+    const idx = parseInt(el.dataset.lineIdx, 10);
+    if(Number.isNaN(idx) || idx < 0 || idx >= lines.length) return;
+    const t = el.textContent.replace(/\r/g, '');
+    if(lines[idx] !== t){ lines[idx] = t; changed = true; }
   });
-  
+  return changed;
+}
+/* The column's live line array (state.cols[col].lines itself, not a copy), with pending typing applied. */
+function getColLines(col){
+  syncDirtyLines(col);
+  return state.cols[col].lines;
+}
+function hasDirtyLines(col){
+  return !!document.querySelector(`#lines-${col} .content[data-dirty="1"]`);
+}
+
+/* In-place for small edits; rebuilt with concat for big ones (a spread of tens of thousands of
+   items into splice() would overflow the call stack). */
+function spliceLines(col, start, deleteCount, items){
+  const c = state.cols[col];
+  if(items.length < 5000){
+    c.lines.splice(start, deleteCount, ...items);
+  } else {
+    c.lines = c.lines.slice(0, start).concat(items, c.lines.slice(start + deleteCount));
+  }
+}
+
+/* lines -> text. pushHistory() snapshots the previous text, so it must run before text changes. */
+function commitLinesToText(col){
+  const c = state.cols[col];
   pushHistory(col);
-  state.cols[col].text = newLines.join('\n');
+  c.text = c.lines.join('\n');
+  c.inputPending = false;
+}
+
+function commitColumnEdits(col){
+  syncDirtyLines(col);
+  commitLinesToText(col);
+}
+
+/* Another column may still hold typing that its (single, shared) debounce timer has not
+   committed yet; a re-diff re-renders every column, so commit those too instead of losing them. */
+function commitOtherDirtyColumns(exceptCol){
+  ['left','mid','right'].forEach(c=>{
+    if(c !== exceptCol && hasDirtyLines(c)) commitColumnEdits(c);
+  });
+}
+function cancelPendingEditTimer(){
+  if(editDebounce){ clearTimeout(editDebounce); editDebounce = null; }
+  pendingEditRun = null;
+}
+
+/* Shared tail of every structural edit (merge / split / replace-selection): the caller has already
+   edited state.cols[col].lines; commit it to .text and re-diff. */
+function finishStructuralEdit(col, restoreCaret){
+  commitOtherDirtyColumns(col);
+  cancelPendingEditTimer();   // superseded: the lines were synced from the DOM just before this edit
+  commitLinesToText(col);
+  clearModelSelection();
+  state.selAnchor = null;
+  recompute({keepView:true, restoreCaret});
+}
+
+/* ----------------------------------------------------------------------
+   Model-layer selection
+     state.sel       = { col, anchor:{lineIdx,charOffset}, focus:{lineIdx,charOffset} }
+                       only while the selection spans 2+ lines; anchor = fixed end, focus = moving end
+     state.selAnchor = { col, lineIdx, charOffset }: fixed end of the current mouse/keyboard selection
+                       (also kept for a single-line selection, which the browser holds natively)
+   getModelSelRange() returns it normalised as { col, selStart, selEnd } (selStart <= selEnd).
+   It never refers to DOM nodes, so scrolling rows in and out of the window cannot break it; the
+   highlight is simply repainted for whichever rows exist (paintModelSelection).
+   ---------------------------------------------------------------------- */
+function cmpPt(a, b){
+  return a.lineIdx !== b.lineIdx ? a.lineIdx - b.lineIdx : a.charOffset - b.charOffset;
+}
+function getModelSelRange(){
+  const s = state.sel;
+  if(!s) return null;
+  const c = cmpPt(s.anchor, s.focus);
+  if(c === 0) return null;
+  return c < 0
+    ? { col: s.col, selStart: s.anchor, selEnd: s.focus }
+    : { col: s.col, selStart: s.focus,  selEnd: s.anchor };
+}
+
+function modelHighlightSupported(){
+  return typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight !== 'undefined';
+}
+
+/* Paint (or clear) the highlight of the model selection on the rows that currently exist in the DOM. */
+function paintModelSelection(){
+  const wrap = document.getElementById('editor-wrap');
+  const r = getModelSelRange();
+  if(modelHighlightSupported()) CSS.highlights.delete('model-sel');
+  document.querySelectorAll('.line.sel-nl, .line.sel-fallback').forEach(el=>el.classList.remove('sel-nl','sel-fallback'));
+  if(wrap) wrap.classList.toggle('model-sel', !!r);
+  if(!r) return;
+  const container = document.getElementById('lines-' + r.col);
+  if(!container) return;
+  const useHl = modelHighlightSupported();
+  const ranges = [];
+  container.querySelectorAll('.content').forEach(el=>{
+    const idx = parseInt(el.dataset.lineIdx, 10);
+    if(Number.isNaN(idx) || idx < r.selStart.lineIdx || idx > r.selEnd.lineIdx) return;
+    const len = el.textContent.length;
+    const from = idx === r.selStart.lineIdx ? Math.min(r.selStart.charOffset, len) : 0;
+    const to   = idx === r.selEnd.lineIdx   ? Math.min(r.selEnd.charOffset, len)   : len;
+    const lineEl = el.parentElement;
+    if(!useHl){ if(to > from || len === 0) lineEl.classList.add('sel-fallback'); return; }
+    if(len === 0){ if(idx < r.selEnd.lineIdx) lineEl.classList.add('sel-nl'); return; }
+    if(to > from){
+      const a = nodeOffsetForCharOffset(el, from), b = nodeOffsetForCharOffset(el, to);
+      const rg = document.createRange();
+      try{ rg.setStart(a.node, a.offset); rg.setEnd(b.node, b.offset); ranges.push(rg); }catch(err){ /* ignore */ }
+    }
+  });
+  if(useHl && ranges.length) CSS.highlights.set('model-sel', new Highlight(...ranges));
+}
+
+function clearModelSelection(){
+  if(!state.sel && !document.querySelector('#editor-wrap.model-sel')) return;
+  state.sel = null;
+  paintModelSelection();
+}
+
+/* A multi-line selection has no native counterpart, but key events (and the browser's own
+   Copy / Cut / Paste menu items) need a focused editable element and a non-empty native
+   selection to be delivered at all. Keep the focus on a painted row of the column and natively
+   "select" that row's text; the CSS hides that native selection and caret while .model-sel is set. */
+function syncNativeSelectionForModel(){
+  const s = state.sel;
+  if(!s) return;
+  let el = document.activeElement;
+  const ok = el && el.classList && el.classList.contains('content') && el.dataset.col === s.col && el.isConnected;
+  if(!ok){
+    el = contentElFor(s.col, s.anchor.lineIdx) || contentElFor(s.col, s.focus.lineIdx)
+      || document.querySelector(`#lines-${s.col} .content`);
+    if(el) el.focus({preventScroll:true});
+  }
+  if(!el) return;
+  const sel = window.getSelection();
+  if(!sel) return;
+  try{
+    const rg = document.createRange();
+    rg.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(rg);
+  }catch(err){ /* ignore */ }
+}
+
+/* Set the selection from anchor to focus (both {lineIdx, charOffset}) in `col`. Spanning 2+ lines
+   -> model selection; within one line -> an ordinary native selection inside that row. */
+function applySelection(col, anchor, focus){
+  state.selAnchor = { col, lineIdx: anchor.lineIdx, charOffset: anchor.charOffset };
+  if(anchor.lineIdx === focus.lineIdx){
+    if(state.sel){ state.sel = null; paintModelSelection(); }
+    const el = contentElFor(col, anchor.lineIdx);
+    if(!el) return;
+    if(document.activeElement !== el) el.focus({preventScroll:true});
+    const a = nodeOffsetForCharOffset(el, anchor.charOffset);
+    const f = nodeOffsetForCharOffset(el, focus.charOffset);
+    try{ window.getSelection().setBaseAndExtent(a.node, a.offset, f.node, f.offset); }catch(err){ /* ignore */ }
+    return;
+  }
+  state.sel = {
+    col,
+    anchor: { lineIdx: anchor.lineIdx, charOffset: anchor.charOffset },
+    focus:  { lineIdx: focus.lineIdx,  charOffset: focus.charOffset }
+  };
+  syncNativeSelectionForModel();
+  paintModelSelection();
+}
+
+/* The selection as { col, selStart, selEnd }: the model selection if there is one, otherwise a
+   native selection that happens to cross rows (converted to line / char offsets). */
+function getEffectiveSelection(){
+  const m = getModelSelRange();
+  if(m) return m;
+  const sel = window.getSelection();
+  if(!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const sEl = closestContentEl(range.startContainer);
+  const eEl = closestContentEl(range.endContainer);
+  if(!sEl || !eEl || sEl.dataset.col !== eEl.dataset.col) return null;
+  const sIdx = parseInt(sEl.dataset.lineIdx, 10), eIdx = parseInt(eEl.dataset.lineIdx, 10);
+  if(Number.isNaN(sIdx) || Number.isNaN(eIdx)) return null;
+  return {
+    col: sEl.dataset.col,
+    selStart: { lineIdx: sIdx, charOffset: charOffsetInEl(sEl, range.startContainer, range.startOffset) },
+    selEnd:   { lineIdx: eIdx, charOffset: charOffsetInEl(eEl, range.endContainer, range.endOffset) }
+  };
+}
+/* Same, but only when the browser cannot handle the selection itself: a model selection, or a
+   native one spanning several rows. A selection inside one row is left to native editing. */
+function getClipboardSelection(){
+  const r = getEffectiveSelection();
+  if(!r) return null;
+  if(!state.sel && r.selStart.lineIdx === r.selEnd.lineIdx) return null;
+  return r;
+}
+
+/* Scroll `col` just enough that file line `lineIdx` is inside its viewport and make sure its row
+   is painted (renderColumn, non-forced, so rows holding uncommitted typing survive). */
+function ensureLineVisible(col, lineIdx){
+  const layout = state.colLayout && state.colLayout[col];
+  const scrollEl = document.getElementById('scroll-' + col);
+  if(!layout || !layout.items || !scrollEl) return false;
+  const k = layout.lineItemByIdx[lineIdx];
+  if(k === undefined) return false;
+  const y = layout.items[k].y;
+  const top = scrollEl.scrollTop, h = scrollEl.clientHeight || 0;
+  if(y < top) scrollEl.scrollTop = y;
+  else if(y + LINE_H > top + h) scrollEl.scrollTop = Math.max(0, y + LINE_H - h);
+  renderColumn(col, false);
+  return true;
+}
+
+/* Put the caret on file line `lineIdx` of `col` at `charOffset`: scroll the line into view, let the
+   column paint it, then fetch the freshly painted row via [data-line-idx] and focus it. */
+function focusLineAt(col, lineIdx, charOffset){
+  if(!ensureLineVisible(col, lineIdx)) return false;
+  const el = contentElFor(col, lineIdx);
+  if(!el) return false;
+  el.focus({preventScroll:true});
+  setCaretCharOffset(el, charOffset);
+  return true;
+}
+
+/* Collapse a model selection to its start / end and put the caret there. */
+function collapseModelSelection(toEnd){
+  const r = getModelSelRange();
+  if(!r) return false;
+  const pt = toEnd ? r.selEnd : r.selStart;
+  state.sel = null;
+  state.selAnchor = null;
+  paintModelSelection();
+  focusLineAt(r.col, pt.lineIdx, pt.charOffset);
+  return true;
+}
+
+/* Starting point for Up/Down/PageUp/PageDown: the caret, or the moving end of a model selection
+   (which is dropped, as a plain arrow key does in any editor). */
+function takeNavBase(el){
+  if(state.sel){
+    const s = state.sel;
+    const base = { col: s.col, lineIdx: s.focus.lineIdx, charOffset: s.focus.charOffset, fromSel: true };
+    state.sel = null;
+    state.selAnchor = null;
+    paintModelSelection();
+    return base;
+  }
+  state.selAnchor = null;
+  const lineIdx = parseInt(el.dataset.lineIdx, 10);
+  if(Number.isNaN(lineIdx)) return null;
+  return { col: el.dataset.col, lineIdx, charOffset: getCaretCharOffset(el), fromSel: false };
 }
 
 let editDebounce = null;
@@ -2689,6 +3248,8 @@ let pendingEditRun = null;
 function onContentInput(e){
   const col = e.target.dataset.col;
   const colObj = state.cols[col];
+  e.target.dataset.dirty = '1';   // virtual scrolling: never remove a row that holds uncommitted typing
+  state.selAnchor = null;
   if(editDebounce) clearTimeout(editDebounce);
   colObj.inputPending = true; // typed but not yet committed to .text -> counts as unsaved
   pendingEditRun = ()=>{
@@ -2705,8 +3266,8 @@ function onContentInput(e){
         restoreCaret = { col, lineIdx: cell.idx, offset: getCaretCharOffset(focusEl) };
       }
     }
-    commitColumnEdits(col);
-    colObj.inputPending = false;
+    commitColumnEdits(col);            // dirty rows -> state.cols[col].lines -> .text
+    commitOtherDirtyColumns(col);      // the timer is shared: don't lose typing left in another column
     recompute({keepView:true, restoreCaret});
   };
   editDebounce = setTimeout(()=>{
@@ -2892,6 +3453,11 @@ function syncPathInput(col){
   el.title = c.userLoaded ? (c.fullPath + '\n' + fileStateText(c)) : '';
 }
 
+// Notify the tab strip to update titles (TabsApi is created at the end of the file, so check for it first)
+function notifyTabLabels(){
+  if(window.TabsApi && window.TabsApi.refreshLabels) window.TabsApi.refreshLabels();
+}
+
 // Refresh everything that depends on the file / dirty state of the columns.
 function updateFileUI(){
   ['left','mid','right'].forEach(col=>{
@@ -2907,6 +3473,7 @@ function updateFileUI(){
     }
     if(saveAsBtn) saveAsBtn.disabled = !c.userLoaded;
   });
+  notifyTabLabels(); // file load / content change / 2-way/3-way switch all pass through here
 }
 
 /* ---------- Messages / dialogs ---------- */
@@ -3717,7 +4284,9 @@ function setupScrollSync(){
         }
       });
       syncingScroll = false;
-      updateGutterViewport();
+      // Virtual scrolling: repaint the visible rows of all columns (and connectors / merge buttons /
+      // minimap viewport) once per frame instead of once per scroll event.
+      schedulePaint();
     });
   });
 }
@@ -3963,37 +4532,20 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   const el = e.target.closest && e.target.closest('.content[contenteditable="true"]');
   if(!el) return;
 
-  const col = el.dataset.col;
-  const container = document.getElementById('lines-' + col);
-  if(!container) return;
-  // Only the real (non-gap) lines in this column have a .content element,
-  // in top-to-bottom order, so stepping through this list already skips
-  // gap markers correctly.
-  const allContents = Array.from(container.querySelectorAll('.content[contenteditable="true"]'));
-  const idx = allContents.indexOf(el);
-  if(idx === -1) return;
-  const targetIdx = e.key==='ArrowDown' ? idx+1 : idx-1;
-  if(targetIdx < 0 || targetIdx >= allContents.length) return; // already at first/last line
-
-  e.preventDefault();
-  const charOffset = getCaretCharOffset(el);
-  const targetEl = allContents[targetIdx];
-  targetEl.focus({preventScroll:true});
-  setCaretCharOffset(targetEl, charOffset);
-
-  // Scroll the target line into view within its own pane only if needed,
-  // without disturbing horizontal scroll position.
-  const paneScroll = container.parentElement;
-  const lineEl = targetEl.closest('.line');
-  if(paneScroll && lineEl){
-    const scrollRect = paneScroll.getBoundingClientRect();
-    const lineRect = lineEl.getBoundingClientRect();
-    if(lineRect.top < scrollRect.top){
-      paneScroll.scrollTop -= (scrollRect.top - lineRect.top);
-    } else if(lineRect.bottom > scrollRect.bottom){
-      paneScroll.scrollTop += (lineRect.bottom - scrollRect.bottom);
-    }
+  // Virtual scrolling: the previous/next line may not be in the DOM at all (it can sit just past
+  // the painted buffer), so never look for it with querySelectorAll. Work out its file-line index
+  // from this row's data-line-idx instead, scroll it into view, let the column paint it, and only
+  // then fetch the element by [data-line-idx].
+  const base = takeNavBase(el);
+  if(!base) return;
+  const lineCount = state.cols[base.col].lines.length;
+  const targetLineIdx = base.lineIdx + (e.key === 'ArrowDown' ? 1 : -1);
+  if(targetLineIdx < 0 || targetLineIdx >= lineCount){   // already at first/last line
+    if(base.fromSel){ e.preventDefault(); focusLineAt(base.col, base.lineIdx, base.charOffset); }
+    return;
   }
+  e.preventDefault();
+  focusLineAt(base.col, targetLineIdx, base.charOffset);
 });
 
 /* Plain (non-shift) Left/Right at the very start/end of a line: same
@@ -4002,12 +4554,16 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
    other side of that boundary for the caret to move into, and Left/Right
    just stop dead at the edge instead of continuing into the
    previous/next line like a normal text editor. Only takes over right at
-   that edge; ordinary within-line movement is left to the browser. */
+   that edge; ordinary within-line movement is left to the browser.
+   With a multi-line (model) selection, Left/Right collapse it to its start/end. */
 document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   if(e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
   if(e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return; // leave modified combos (shift-select, word-jump) to default/other handling
   const el = e.target.closest && e.target.closest('.content[contenteditable="true"]');
   if(!el) return;
+
+  if(state.sel){ e.preventDefault(); collapseModelSelection(e.key === 'ArrowRight'); return; }
+
   const sel = window.getSelection();
   if(!sel || sel.rangeCount===0 || !sel.isCollapsed) return; // an active selection collapsing onto one edge is the browser's own job
 
@@ -4016,81 +4572,65 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   if(e.key === 'ArrowLeft' && charOffset > 0) return; // not at the start yet -- native handles this
 
   const col = el.dataset.col;
-  const container = document.getElementById('lines-' + col);
-  if(!container) return;
-  const allContents = Array.from(container.querySelectorAll('.content[contenteditable="true"]'));
-  const idx = allContents.indexOf(el);
-  if(idx === -1) return;
-  const targetIdx = e.key==='ArrowRight' ? idx+1 : idx-1;
-  if(targetIdx < 0 || targetIdx >= allContents.length) return; // already at the very first/last line
+  const lineIdx = parseInt(el.dataset.lineIdx, 10);
+  if(Number.isNaN(lineIdx)) return;
+  state.selAnchor = null;
+  const targetLineIdx = e.key === 'ArrowRight' ? lineIdx + 1 : lineIdx - 1;
+  if(targetLineIdx < 0 || targetLineIdx >= state.cols[col].lines.length) return; // already at the very first/last line
 
   e.preventDefault();
-  const targetEl = allContents[targetIdx];
-  targetEl.focus({preventScroll:true});
-  setCaretCharOffset(targetEl, e.key==='ArrowRight' ? 0 : targetEl.textContent.length);
-
-  // Scroll the target line into view within its own pane only if needed,
-  // without disturbing horizontal scroll position -- same as plain Up/Down
-  // above.
-  const paneScroll = container.parentElement;
-  const lineEl = targetEl.closest('.line');
-  if(paneScroll && lineEl){
-    const scrollRect = paneScroll.getBoundingClientRect();
-    const lineRect = lineEl.getBoundingClientRect();
-    if(lineRect.top < scrollRect.top){
-      paneScroll.scrollTop -= (scrollRect.top - lineRect.top);
-    } else if(lineRect.bottom > scrollRect.bottom){
-      paneScroll.scrollTop += (lineRect.bottom - scrollRect.bottom);
-    }
-  }
+  focusLineAt(col, targetLineIdx, e.key === 'ArrowRight' ? 0 : Number.MAX_SAFE_INTEGER);
 });
 
 /* PageUp/PageDown: scroll the pane by one screenful and move the caret
    along with it, like a normal text editor -- by default the browser just
    tries to page-scroll within whichever tiny per-line contenteditable div
-   currently has focus (the same per-line-div issue as Up/Down and
-   Left/Right above), which visibly does nothing useful and leaves the
-   caret behind wherever it was. Moves the caret by the same number of
-   lines the view scrolls, so it lands in roughly the same on-screen spot
-   as before, the same as most editors. */
+   currently has focus, which visibly does nothing useful and leaves the
+   caret behind wherever it was. The target line is computed from the focused
+   row's data-line-idx (lineIdx +/- linesPerPage), not looked up in the DOM:
+   with virtual scrolling it is usually not painted yet, so the pane is scrolled
+   and repainted first and the row is then fetched by [data-line-idx]. */
 document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   if(e.key !== 'PageUp' && e.key !== 'PageDown') return;
   if(e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return; // leave modified combos to default handling
   const el = e.target.closest && e.target.closest('.content[contenteditable="true"]');
   if(!el) return;
 
-  const col = el.dataset.col;
-  const container = document.getElementById('lines-' + col);
+  const base = takeNavBase(el);
+  if(!base) return;
+  const col = base.col;
   const paneScroll = document.getElementById('scroll-' + col);
-  if(!container || !paneScroll) return;
+  if(!paneScroll) return;
 
   e.preventDefault();
 
-  // Only the real (non-gap) lines in this column have a .content element,
-  // in top-to-bottom order, so stepping through this list already skips
-  // gap markers correctly (same as Up/Down above); gap rows also take up
-  // zero rendered height (see LINE_H usage elsewhere), so counting by
-  // index here lines up with counting by pixels below.
-  const allContents = Array.from(container.querySelectorAll('.content[contenteditable="true"]'));
-  const idx = allContents.indexOf(el);
-  if(idx === -1) return;
-
-  // How many lines make up one "page": as many whole lines as fit in the
-  // pane's visible height. Using this same line count for both the scroll
-  // distance and the caret's line movement keeps them in lockstep, so the
-  // caret ends up at roughly the same on-screen row after paging.
+  // One "page" = as many whole lines as fit in the pane. Gap rows take no height (GAP_H = 0), so
+  // a line count and a pixel distance of lines*LINE_H are the same thing.
   const linesPerPage = Math.max(1, Math.floor(paneScroll.clientHeight / LINE_H));
   const direction = e.key === 'PageDown' ? 1 : -1;
+  const lineCount = state.cols[col].lines.length;
 
   const maxScrollTop = Math.max(0, paneScroll.scrollHeight - paneScroll.clientHeight);
-  const newScrollTop = Math.max(0, Math.min(maxScrollTop, paneScroll.scrollTop + direction*linesPerPage*LINE_H));
-  paneScroll.scrollTop = newScrollTop; // the existing scroll-sync listener (setupScrollSync) keeps the other panes aligned to this
+  paneScroll.scrollTop = Math.max(0, Math.min(maxScrollTop, paneScroll.scrollTop + direction*linesPerPage*LINE_H)); // the scroll-sync listener keeps the other panes aligned
+  renderColumn(col, false);
 
-  const targetIdx = Math.max(0, Math.min(allContents.length-1, idx + direction*linesPerPage));
-  const charOffset = getCaretCharOffset(el);
-  const targetEl = allContents[targetIdx];
-  targetEl.focus({preventScroll:true});
-  setCaretCharOffset(targetEl, charOffset);
+  const targetLineIdx = Math.max(0, Math.min(lineCount-1, base.lineIdx + direction*linesPerPage));
+  focusLineAt(col, targetLineIdx, base.charOffset);
+});
+
+/* Home / End / Escape while a multi-line (model) selection is active: drop the selection and put
+   the caret at the moving end (Home/End also go to that line's start/end). */
+document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
+  if(!state.sel) return;
+  if(e.key !== 'Home' && e.key !== 'End' && e.key !== 'Escape') return;
+  if(e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+  const s = state.sel;
+  const f = s.focus;
+  state.sel = null;
+  state.selAnchor = null;
+  paintModelSelection();
+  e.preventDefault();
+  focusLineAt(s.col, f.lineIdx, e.key === 'Home' ? 0 : e.key === 'End' ? Number.MAX_SAFE_INTEGER : f.charOffset);
 });
 
 /* ======================================================================
@@ -4120,61 +4660,40 @@ function charOffsetInEl(el, node, offset){
    selection -- even though here the selection may span several lines
    that are each their own separate contenteditable div (see
    renderColumn), so the browser has no native way to do this itself.
-   insertText may itself contain '\n' (e.g. a multi-line paste), which
-   splits into that many resulting lines. Passing '' just deletes the
-   selection (used for Backspace/Delete/Cut). Returns true if a
-   cross-line selection was found and handled, false otherwise (e.g. the
-   selection was collapsed or confined to a single line, in which case
-   the browser's own native editing already does the right thing and
-   should be left alone). */
+   Works purely on state.cols[col].lines using the model selection
+   (selStart / selEnd = {lineIdx, charOffset}), so it does not matter
+   how many of the selected rows are actually painted. insertText may
+   itself contain '\n' (e.g. a multi-line paste), which splits into that
+   many resulting lines. Passing '' just deletes the selection (used for
+   Backspace/Delete/Cut). Returns true if a cross-line selection was found
+   and handled, false otherwise (e.g. the selection was collapsed or
+   confined to a single line, in which case the browser's own native
+   editing already does the right thing and should be left alone). */
 function replaceCrossLineSelection(insertText){
-  const sel = window.getSelection();
-  if(!sel || sel.rangeCount===0 || sel.isCollapsed) return false;
-  const range = sel.getRangeAt(0);
-  const startEl = closestContentEl(range.startContainer);
-  const endEl = closestContentEl(range.endContainer);
-  if(!startEl || !endEl || startEl.dataset.col !== endEl.dataset.col) return false;
-  if(startEl === endEl) return false; // single line: native editing already handles this
+  const r = getClipboardSelection();
+  if(!r) return false;
+  const col = r.col;
+  const lines = getColLines(col);                 // state.cols[col].lines + uncommitted typing
+  const last = lines.length - 1;
+  if(last < 0) return false;
+  const startLineIdx = Math.max(0, Math.min(r.selStart.lineIdx, last));
+  const endLineIdx = Math.max(startLineIdx, Math.min(r.selEnd.lineIdx, last));
+  if(startLineIdx === endLineIdx) return false;   // single line: native editing handles this
 
-  const col = startEl.dataset.col;
-  const container = document.getElementById('lines-' + col);
-  if(!container) return false;
+  const prefix = (lines[startLineIdx] || '').slice(0, r.selStart.charOffset);
+  const suffix = (lines[endLineIdx] || '').slice(r.selEnd.charOffset);
 
-  // Pull every line's LIVE (possibly not-yet-committed) text straight from
-  // the DOM, same approach as mergeLinesInColumn/commitColumnEdits.
-  const lineEls = container.querySelectorAll('.line:not(.empty) .content[contenteditable="true"]');
-  const liveLines = [];
-  lineEls.forEach(elx=>{ liveLines[+elx.dataset.lineIdx] = elx.textContent.replace(/\r/g, ''); });
-
-  const startLineIdx = parseInt(startEl.dataset.lineIdx, 10);
-  const endLineIdx = parseInt(endEl.dataset.lineIdx, 10);
-  if(Number.isNaN(startLineIdx) || Number.isNaN(endLineIdx)) return false;
-  // range.startContainer/endContainer are always in document order (earlier
-  // point first) regardless of which direction the user dragged (see the
-  // copy handler below), so startLineIdx is always <= endLineIdx here.
-  const startCharOffset = charOffsetInEl(startEl, range.startContainer, range.startOffset);
-  const endCharOffset = charOffsetInEl(endEl, range.endContainer, range.endOffset);
-
-  const prefix = (liveLines[startLineIdx] || '').slice(0, startCharOffset);
-  const suffix = (liveLines[endLineIdx] || '').slice(endCharOffset);
-
-  const pieces = (insertText || '').split('\n');
+  const pieces = String(insertText || '').replace(/\r\n?/g, '\n').split('\n');
   pieces[0] = prefix + pieces[0];
   pieces[pieces.length-1] = pieces[pieces.length-1] + suffix;
-  liveLines.splice(startLineIdx, endLineIdx-startLineIdx+1, ...pieces);
+  spliceLines(col, startLineIdx, endLineIdx - startLineIdx + 1, pieces);
 
-  // A pending debounced commit from ordinary typing is now superseded by
-  // this (which already reads the live, up-to-the-moment text) -- cancel
-  // it so it doesn't redundantly re-fire and re-render afterward.
-  if(editDebounce){ clearTimeout(editDebounce); editDebounce = null; }
-
-  pushHistory(col);
-  state.cols[col].text = liveLines.join('\n');
-
-  const lastIdx = pieces.length-1;
-  const targetLineIdx = startLineIdx + lastIdx;
-  const targetOffset = pieces[lastIdx].length - suffix.length;
-  recompute({keepView:true, restoreCaret:{col, lineIdx:targetLineIdx, offset:targetOffset}});
+  const lastPiece = pieces.length - 1;
+  finishStructuralEdit(col, {
+    col,
+    lineIdx: startLineIdx + lastPiece,
+    offset: pieces[lastPiece].length - suffix.length
+  });
   return true;
 }
 
@@ -4183,33 +4702,18 @@ function replaceCrossLineSelection(insertText){
    makes Delete-at-end-of-line / Backspace-at-start-of-line do something,
    since (as explained above) there's otherwise nothing on the other side
    of the per-line contenteditable boundary for those keys to reach
-   across. Reads every line's LIVE (possibly not-yet-committed) text
-   straight from the DOM, same approach as
-   replaceCrossLineSelection/commitColumnEdits, so an in-progress edit on
-   either line isn't lost. The caret ends up at the junction point, i.e.
+   across. Edits state.cols[col].lines directly (after applying any
+   uncommitted typing from the painted rows), so lines that are not in
+   the DOM are never lost. The caret ends up at the junction point, i.e.
    the end of line lineIdx's original text, so typing continues exactly
    where the deleted newline used to be. */
 function mergeLinesInColumn(col, lineIdx){
-  const container = document.getElementById('lines-' + col);
-  if(!container) return;
+  const lines = getColLines(col);
+  if(lineIdx < 0 || lineIdx + 1 >= lines.length) return;
 
-  const lineEls = container.querySelectorAll('.line:not(.empty) .content[contenteditable="true"]');
-  const liveLines = [];
-  lineEls.forEach(elx=>{ liveLines[+elx.dataset.lineIdx] = elx.textContent.replace(/\r/g, ''); });
-
-  if(lineIdx < 0 || lineIdx+1 >= liveLines.length) return;
-
-  const joinOffset = (liveLines[lineIdx] || '').length;
-  liveLines.splice(lineIdx, 2, (liveLines[lineIdx] || '') + (liveLines[lineIdx+1] || ''));
-
-  // A pending debounced commit from ordinary typing is now superseded by
-  // this (which already reads the live, up-to-the-moment text) -- cancel
-  // it so it doesn't redundantly re-fire and re-render afterward.
-  if(editDebounce){ clearTimeout(editDebounce); editDebounce = null; }
-
-  pushHistory(col);
-  state.cols[col].text = liveLines.join('\n');
-  recompute({keepView:true, restoreCaret:{col, lineIdx, offset:joinOffset}});
+  const joinOffset = (lines[lineIdx] || '').length;
+  spliceLines(col, lineIdx, 2, [(lines[lineIdx] || '') + (lines[lineIdx+1] || '')]);
+  finishStructuralEdit(col, {col, lineIdx, offset: joinOffset});
 }
 
 document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
@@ -4217,6 +4721,13 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   if(e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return; // leave modified combos (e.g. word-delete) to default handling
   const el = e.target.closest && e.target.closest('.content[contenteditable="true"]');
   if(!el) return;
+
+  // A multi-line selection (model, or native across rows): remove it from state.cols[col].lines.
+  if(getClipboardSelection()){
+    e.preventDefault();
+    replaceCrossLineSelection('');
+    return;
+  }
 
   const sel = window.getSelection();
   if(!sel || sel.rangeCount===0) return;
@@ -4250,31 +4761,18 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
    caret when startOffset===endOffset, otherwise the line's own selected
    text gets dropped, same as a normal editor overtyping a selection),
    pushing everything from the split point onward onto a brand-new line
-   in state. This is the single-line counterpart to
+   in state.cols[col].lines. This is the single-line counterpart to
    replaceCrossLineSelection: it exists because Enter can't just be left
    to the browser's default contenteditable behavior here (see below). */
 function splitLineInColumn(col, lineIdx, startOffset, endOffset){
-  const container = document.getElementById('lines-' + col);
-  if(!container) return;
+  const lines = getColLines(col);
+  if(lineIdx < 0 || lineIdx >= lines.length) return;
 
-  const lineEls = container.querySelectorAll('.line:not(.empty) .content[contenteditable="true"]');
-  const liveLines = [];
-  lineEls.forEach(elx=>{ liveLines[+elx.dataset.lineIdx] = elx.textContent.replace(/\r/g, ''); });
-  if(lineIdx < 0 || lineIdx >= liveLines.length) return;
-
-  const line = liveLines[lineIdx] || '';
+  const line = lines[lineIdx] || '';
   const prefix = line.slice(0, startOffset);
   const suffix = line.slice(endOffset);
-  liveLines.splice(lineIdx, 1, prefix, suffix);
-
-  // A pending debounced commit from ordinary typing is now superseded by
-  // this (which already reads the live, up-to-the-moment text) -- cancel
-  // it so it doesn't redundantly re-fire and re-render afterward.
-  if(editDebounce){ clearTimeout(editDebounce); editDebounce = null; }
-
-  pushHistory(col);
-  state.cols[col].text = liveLines.join('\n');
-  recompute({keepView:true, restoreCaret:{col, lineIdx:lineIdx+1, offset:0}});
+  spliceLines(col, lineIdx, 1, [prefix, suffix]);
+  finishStructuralEdit(col, {col, lineIdx: lineIdx+1, offset: 0});
 }
 
 /* Enter key. Each line is rendered as its own separate contenteditable
@@ -4294,16 +4792,18 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   const el = e.target.closest && e.target.closest('.content[contenteditable="true"]');
   if(!el) return;
 
+  // A multi-line selection (model, or native across rows) becomes one line break.
+  if(getClipboardSelection()){
+    e.preventDefault();
+    replaceCrossLineSelection('\n');
+    return;
+  }
+
   const sel = window.getSelection();
   if(sel && sel.rangeCount>0 && !sel.isCollapsed){
     const range = sel.getRangeAt(0);
     const startEl = closestContentEl(range.startContainer);
     const endEl = closestContentEl(range.endContainer);
-    if(startEl && endEl && startEl.dataset.col===endEl.dataset.col && startEl!==endEl){
-      e.preventDefault();
-      replaceCrossLineSelection('\n');
-      return;
-    }
     if(startEl===el && endEl===el){
       e.preventDefault();
       const startOffset = charOffsetInEl(el, range.startContainer, range.startOffset);
@@ -4325,51 +4825,60 @@ document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   splitLineInColumn(col, lineIdx, offset, offset);
 });
 
-/* Typing a character, IME composition, or a paste/drag-drop while a
-   cross-line selection is active: beforeinput is the only reliable place
-   to catch the actual text being inserted (arbitrary characters, IME
-   results, or clipboard/drag contents), which keydown alone can't give
-   us. deleteContentBackward/Forward are also handled here as a fallback
-   for input methods (e.g. some virtual keyboards) that go straight to
-   beforeinput without a matching keydown Backspace/Delete. */
+/* Typing a character, a paste/drag-drop, Enter or a delete while a
+   multi-line selection is active (model selection, or a native one that
+   crosses rows): beforeinput is the only reliable place to catch the
+   actual text being inserted (arbitrary characters, IME results, or
+   clipboard/drag contents), which keydown alone can't give us.
+   deleteContentBackward/Forward and the other delete* types are handled
+   here too, for input methods (e.g. some virtual keyboards) that go
+   straight to beforeinput without a matching keydown Backspace/Delete.
+   Any other input type is swallowed while a model selection exists, so it
+   can't fall through onto the row that merely holds the keyboard focus. */
 document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
-  const sel = window.getSelection();
-  if(!sel || sel.rangeCount===0 || sel.isCollapsed) return;
-  const range = sel.getRangeAt(0);
-  const startEl = closestContentEl(range.startContainer);
-  const endEl = closestContentEl(range.endContainer);
-  if(!startEl || !endEl || startEl.dataset.col !== endEl.dataset.col || startEl===endEl) return;
+  if(!getClipboardSelection()) return;
 
   let insertText = null;
-  if(e.inputType==='insertText' || e.inputType==='insertReplacementText'){
-    insertText = e.data || '';
-  } else if(e.inputType==='insertFromPaste' || e.inputType==='insertFromDrop'){
+  const t = e.inputType;
+  if(t==='insertText' || t==='insertReplacementText'){
+    insertText = e.data || (e.dataTransfer && e.dataTransfer.getData('text/plain')) || '';
+  } else if(t==='insertFromPaste' || t==='insertFromDrop'){
     insertText = (e.dataTransfer && e.dataTransfer.getData('text/plain')) || '';
-  } else if(e.inputType==='insertParagraph' || e.inputType==='insertLineBreak'){
+  } else if(t==='insertParagraph' || t==='insertLineBreak'){
     insertText = '\n';
-  } else if(e.inputType==='deleteContentBackward' || e.inputType==='deleteContentForward'){
+  } else if(t && t.indexOf('delete') === 0){
     insertText = '';
   } else {
-    return; // some other input type over a cross-line selection -- leave untouched
+    if(state.sel && e.cancelable) e.preventDefault();
+    return;
   }
 
   e.preventDefault();
   replaceCrossLineSelection(insertText);
 });
 
+/* IME: composition cannot be cancelled in beforeinput, and would overwrite the row that holds
+   the keyboard focus. The key that starts a composition reports key === 'Process', so remove the
+   selected text first, before the composition begins. */
+document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
+  if(!state.sel) return;
+  if(e.key !== 'Process' && e.keyCode !== 229) return;
+  replaceCrossLineSelection('');
+});
+
 /* Multi-line text selection: each line is rendered as its own separate
    contenteditable div (see renderColumn), which browsers treat as an
-   editing boundary during a native mouse drag -- dragging from one line
-   into the next just gets clipped at that boundary, so only a single
-   line's text could ever be selected. Handling the drag manually with the
-   Selection API bypasses that per-element clipping, letting a drag span
-   any number of lines within the same pane, same as a normal editor. */
+   editing boundary during a native mouse drag -- and with virtual scrolling
+   the rows a drag passes over are created and recycled as the pane
+   scrolls, so no DOM Range can span them anyway. The selection is therefore
+   kept in the data layer (state.sel / state.selAnchor, as
+   {lineIdx, charOffset} pairs) and only *painted* onto whichever rows
+   currently exist (paintModelSelection, re-run by renderColumn after every
+   repaint). Pointer positions are converted to {lineIdx, charOffset}
+   through the column layout, so a drag can run across any number of
+   screens. */
 (function setupMultiLineSelection(){
   let isSelecting = false;
-  // The anchor is the fixed end of the selection (where a plain click
-  // started it); it persists after mouseup so a later Shift+click can
-  // extend the selection from that same point, like a normal text editor.
-  let anchorNode = null, anchorOffset = 0, anchorCol = null;
 
   // Latest raw pointer position, updated on every mousemove while
   // selecting. Read by the auto-scroll frame loop below rather than
@@ -4394,103 +4903,69 @@ document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
     return null;
   }
 
-  /* True if (nodeA, offsetA) sits after (nodeB, offsetB) in document order.
-     Used below to always hand setBaseAndExtent its two endpoints in
-     document order, regardless of which one the user actually clicked
-     first -- see extendTo. */
-  function isAfter(nodeA, offsetA, nodeB, offsetB){
-    const rA = document.createRange();
-    rA.setStart(nodeA, offsetA);
-    const rB = document.createRange();
-    rB.setStart(nodeB, offsetB);
-    return rA.compareBoundaryPoints(Range.START_TO_START, rB) > 0;
-  }
+  /* Pointer position -> {col, lineIdx, charOffset} in column `col`. The line comes from the
+     layout (works for any scroll position, painted or not); the character offset is read from
+     the painted row, or estimated from the monospace glyph width if the row is not painted. */
+  function hitTest(col, x, y){
+    const scrollEl = document.getElementById('scroll-' + col);
+    const container = document.getElementById('lines-' + col);
+    const layout = state.colLayout && state.colLayout[col];
+    if(!scrollEl || !container || !layout || !layout.items || !layout.items.length) return null;
 
-  /* Core of extendTo below, factored out so keyboard Shift+Arrow selection
-     (see setupKeyboardSelection further down) can extend the selection to
-     an arbitrary (node, offset) it computed itself, the same way a mouse
-     drag extends to wherever the pointer is. */
-  function extendToPoint(node, offset){
-    if(!anchorNode) return;
-    const sel = window.getSelection();
-    if(!sel) return;
-    try{
-      // Chrome bug: when the drag's starting point (offset 0, i.e. the
-      // very front of a line) ends up as the Selection's "base" of a
-      // *backward* selection -- which happens whenever the user starts
-      // right at the front of a line and drags upward into an earlier
-      // line's separate contenteditable div -- the resulting Selection
-      // silently breaks: its toString() comes back empty and the native
-      // right-click "Copy" menu item is disabled, even though the
-      // selected Range itself is perfectly valid. Our own anchor
-      // bookkeeping above (anchorNode/anchorOffset, used for future
-      // shift+click extension) doesn't care which endpoint the native
-      // Selection calls "base" vs "extent", and neither does anything
-      // downstream (buildMultiLineClipboardText etc. all read
-      // range.startContainer/endContainer, which are already normalized
-      // to document order regardless). So always pass the two endpoints
-      // to setBaseAndExtent in document order -- this yields the exact
-      // same selected Range as before, just always as a "forward"
-      // selection, which never hits the bug.
-      let baseNode = anchorNode, baseOffset = anchorOffset;
-      let extNode = node, extOffset = offset;
-      if(isAfter(baseNode, baseOffset, extNode, extOffset)){
-        [baseNode, baseOffset, extNode, extOffset] = [extNode, extOffset, baseNode, baseOffset];
+    const sRect = scrollEl.getBoundingClientRect();
+    const cy = Math.min(Math.max(y, sRect.top + 1), sRect.bottom - 1);   // a pointer outside the pane acts as if on its edge
+    const cRect = container.getBoundingClientRect();
+    const localY = cy - cRect.top;
+    const items = layout.items;
+
+    let k = lastItemAtOrBefore(items, localY);
+    if(k < 0) k = 0;
+    while(k > 0 && items[k].k !== 'l') k--;                    // gap markers are not lines
+    while(k < items.length - 1 && items[k].k !== 'l') k++;
+    const it = items[k];
+    if(!it || it.k !== 'l') return null;
+
+    const lineIdx = it.idx;
+    const el = contentElFor(col, lineIdx);
+    const text = getColLines(col)[lineIdx] || '';
+    const len = el ? el.textContent.length : text.length;
+
+    let lastReal = items.length - 1;
+    while(lastReal > 0 && items[lastReal].k !== 'l') lastReal--;
+    let charOffset;
+    if(k === lastReal && localY >= it.y + LINE_H) charOffset = len;      // below the last line -> its end
+    else if(localY < it.y) charOffset = 0;                                // above the first line
+    else if(el){
+      const r = el.getBoundingClientRect();
+      if(x <= r.left) charOffset = 0;
+      else {
+        const cp = caretFromPoint(Math.min(x, r.right - 1), r.top + r.height / 2);
+        charOffset = (cp && el.contains(cp.node)) ? charOffsetInEl(el, cp.node, cp.offset) : len;
       }
-      sel.setBaseAndExtent(baseNode, baseOffset, extNode, extOffset);
-    }catch(err){ /* point briefly resolved to an invalid range mid-drag; ignore */ }
-  }
-
-  /* If (node, offset) isn't inside any line's editable .content -- most
-     commonly because it landed in that line's line-number gutter cell
-     (.num), which sits immediately to the left of .content within the
-     same .line row -- snap it to the start of that line's .content
-     instead. This matters because a drag released past the pane's left
-     edge gets clamped by autoScrollTick below to just inside the pane's
-     own bounding box (rect.left + 1), which is still well within the
-     46px-wide .num column, not .content. Left un-snapped, the resulting
-     caret point sits on plain non-editable text; handing that to
-     setBaseAndExtent silently leaves no contenteditable element focused,
-     so a later Backspace/Delete keydown has nothing valid to target and
-     does nothing at all -- even though window.getSelection() still shows
-     a seemingly valid, non-collapsed selection. */
-  function snapCaretIntoContent(node, offset){
-    if(!node) return null;
-    if(closestContentEl(node)) return {node, offset};
-    const el = node.nodeType === 1 ? node : node.parentElement;
-    const lineEl = el && el.closest('.line');
-    const contentEl = lineEl && lineEl.querySelector('.content[contenteditable="true"]');
-    return contentEl ? {node: contentEl, offset: 0} : null;
+    } else {
+      const cw = getCharWidth();
+      charOffset = Math.max(0, Math.min(len, Math.round((x - (cRect.left + 46 + 8)) / cw)));
+    }
+    return {col, lineIdx, charOffset};
   }
 
   function extendTo(x, y){
-    const caret = caretFromPoint(x, y);
-    if(!caret) return;
-    const snapped = snapCaretIntoContent(caret.node, caret.offset);
-    if(!snapped) return;
-    extendToPoint(snapped.node, snapped.offset);
+    const a = state.selAnchor;
+    if(!a) return;
+    const pt = hitTest(a.col, x, y);
+    if(!pt) return;
+    const cur = state.sel ? state.sel.focus : null;
+    if(cur && cur.lineIdx === pt.lineIdx && cur.charOffset === pt.charOffset) return;   // nothing moved
+    applySelection(a.col, a, pt);
   }
 
-  /* Whether (x,y) falls inside the current (possibly cross-line) selection.
-     Range.comparePoint compares plain document position, so it works here
-     even though the selection's two ends can sit in two different
-     per-line contenteditable divs -- it doesn't care that they're
-     separate editable roots, only where they fall in document order. */
+  /* Whether (x,y) falls inside the current multi-line selection (compared as line/char positions). */
   function isPointWithinSelection(x, y){
-    const sel = window.getSelection();
-    if(!sel || sel.rangeCount===0 || sel.isCollapsed) return false;
-    const caret = caretFromPoint(x, y);
-    if(!caret) return false;
-    const range = sel.getRangeAt(0);
-    try{ return range.comparePoint(caret.node, caret.offset) === 0; }
-    catch(err){ return false; }
-  }
-
-  function scrollElForCol(col){
-    if(col === 'left') return document.getElementById('scroll-left');
-    if(col === 'mid') return document.getElementById('scroll-mid');
-    if(col === 'right') return document.getElementById('scroll-right');
-    return null;
+    const r = getModelSelRange();
+    if(!r) return false;
+    const pt = hitTest(r.col, x, y);
+    if(!pt) return false;
+    return cmpPt(pt, r.selStart) >= 0 && cmpPt(pt, r.selEnd) <= 0;
   }
 
   // Edge-scroll tuning: within EDGE_MARGIN px of the pane's inner edge,
@@ -4519,7 +4994,8 @@ document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
 
   function autoScrollTick(){
     if(!isSelecting){ autoScrollHandle = null; return; }
-    const scrollEl = scrollElForCol(anchorCol);
+    const anchor = state.selAnchor;
+    const scrollEl = anchor ? document.getElementById('scroll-' + anchor.col) : null;
     if(scrollEl){
       const rect = scrollEl.getBoundingClientRect();
 
@@ -4532,6 +5008,9 @@ document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
 
       if(dy) scrollEl.scrollTop += dy;
       if(dx) scrollEl.scrollLeft += dx;
+      // Paint the rows that just scrolled into view right away (the scroll event only repaints on
+      // the next animation frame), so the hit test below finds them and the highlight follows.
+      if(dy || dx) renderColumn(anchor.col, false);
 
       // Extend the selection every frame (not just on scroll) so a
       // stationary pointer inside the pane still tracks smoothly, and
@@ -4560,59 +5039,65 @@ document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
 
   editorWrapEl.addEventListener('mousedown', (e)=>{
     if(e.button === 2){
-      // Right-click: a browser normally leaves an existing selection alone
-      // (and shows "Copy" in its context menu) as long as the click lands
-      // inside it, only collapsing it to the click point otherwise. But
-      // since each line here is its own separate contenteditable div (see
-      // renderColumn), a selection spanning more than one line is a range
-      // straddling multiple editable roots rather than the single-field
-      // selection the browser expects, and its default mousedown handling
-      // clears that instead of recognizing the click as "inside" it.
-      // Detect that case ourselves and suppress the default handling so
-      // the selection -- and with it, native right-click > Copy -- survives.
-      if(isPointWithinSelection(e.clientX, e.clientY)) e.preventDefault();
+      // Right-click inside a multi-line selection must keep it (and with it the
+      // clipboard text the contextmenu handler prepares); anywhere else it
+      // behaves like a normal click and drops it.
+      if(state.sel){
+        const c = e.target.closest && e.target.closest('.content[contenteditable="true"]');
+        if(c && c.dataset.col === state.sel.col && isPointWithinSelection(e.clientX, e.clientY)) e.preventDefault();
+        else clearModelSelection();
+      }
       return;
     }
     if(e.button !== 0) return; // left button only
-    if(e.detail > 1) return; // let native double/triple-click word/line selection behave normally
+    if(e.detail > 1){          // let native double/triple-click word/line selection behave normally
+      if(state.sel) clearModelSelection();
+      state.selAnchor = null;
+      return;
+    }
     const contentEl = e.target.closest('.content[contenteditable="true"]');
     if(!contentEl || e.target.closest('.actbtn')) return;
 
     lastClientX = e.clientX; lastClientY = e.clientY;
+    const col = contentEl.dataset.col;
 
-    if(e.shiftKey && anchorNode && anchorCol === contentEl.dataset.col){
-      // Shift+click: keep the existing anchor and just extend the
-      // selection's other end to the click point, same as native
-      // shift+click text selection.
-      e.preventDefault();
-      startSelecting();
-      extendTo(e.clientX, e.clientY);
-      return;
+    if(e.shiftKey){
+      // Shift+click: keep the existing anchor (or the caret, if there is none) and just
+      // extend the selection's other end to the click point.
+      let anchor = (state.selAnchor && state.selAnchor.col === col) ? state.selAnchor : null;
+      if(!anchor){
+        const ae = document.activeElement;
+        const idx = ae && ae.dataset ? parseInt(ae.dataset.lineIdx, 10) : NaN;
+        if(ae && ae.classList && ae.classList.contains('content') && ae.dataset.col === col && !Number.isNaN(idx)){
+          anchor = {col, lineIdx: idx, charOffset: getCaretCharOffset(ae)};
+        }
+      }
+      if(anchor){
+        e.preventDefault();
+        state.selAnchor = anchor;
+        startSelecting();
+        extendTo(e.clientX, e.clientY);
+        return;
+      }
     }
 
     // Plain click: start a brand new selection anchored here. Suppress the
     // browser's own default mousedown selection handling and place the
     // (initially collapsed) caret ourselves -- if we let it run alongside
-    // our mousemove-driven extension below, the two fight over the
-    // selection during a drag (the native one keeps clipping back to a
-    // single contenteditable line), which is what made a plain drag
-    // intermittently only select one line.
+    // our drag-driven extension below, the two fight over the selection.
     e.preventDefault();
+    const pt = hitTest(col, e.clientX, e.clientY);
+    if(!pt) return;
     startSelecting();
-    anchorCol = contentEl.dataset.col;
-    const caret = caretFromPoint(e.clientX, e.clientY);
-    anchorNode = caret ? caret.node : contentEl;
-    anchorOffset = caret ? caret.offset : 0;
-    contentEl.focus({preventScroll:true});
-    const sel = window.getSelection();
-    if(sel){
-      try{ sel.setBaseAndExtent(anchorNode, anchorOffset, anchorNode, anchorOffset); }
-      catch(err){ /* ignore */ }
-    }
+    clearModelSelection();
+    state.selAnchor = pt;
+    const el = contentElFor(col, pt.lineIdx) || contentEl;
+    el.focus({preventScroll:true});
+    setCaretCharOffset(el, pt.charOffset);
   });
 
   document.addEventListener('mousemove', (e)=>{
-    if(!isSelecting || !anchorNode) return;
+    if(!isSelecting || !state.selAnchor) return;
     lastClientX = e.clientX; lastClientY = e.clientY;
     // The auto-scroll frame loop (started on mousedown) reads
     // lastClientX/Y every frame and both scrolls the pane when the
@@ -4626,22 +5111,12 @@ document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
     stopSelecting();
   });
 
-  /* Shift+Arrow keyboard selection: for the same reason plain Up/Down
-     navigation and mouse-drag selection above both need custom handling
-     -- each line is its own separate contenteditable div, so there's
-     nothing on the other side of that boundary for the browser's own
-     shift+arrow extension to reach across -- native shift+arrow can only
-     ever extend as far as the edge of whichever line currently has focus.
-     Reuses this same IIFE's anchor/extendToPoint machinery, so a
-     selection can be started or continued interchangeably with the mouse
-     or the keyboard, and the result is exactly the same kind of Selection
-     either way -- meaning it's already copy/cut/context-menu-safe via the
-     handlers below (buildMultiLineClipboardText, the 'copy'/'cut'
-     listeners, and the contextmenu listener) without any changes there. */
-  function isSamePoint(nodeA, offsetA, nodeB, offsetB){
-    return nodeA === nodeB && offsetA === offsetB;
-  }
-
+  /* Shift+Arrow keyboard selection: native shift+arrow can only ever extend as far as the edge
+     of whichever line currently has focus (each line is its own contenteditable div), and with
+     virtual scrolling the target row may not even exist yet. So the moving end of the selection is
+     computed on the data (lines / offsets), the target line is scrolled into view, and the result
+     goes through the same applySelection() as the mouse. Mouse and keyboard can therefore be mixed
+     freely: a selection started with one can be continued with the other. */
   document.addEventListener('keydown', (e)=>{
     if(!e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return; // leave modified combos to default handling
     if(e.key!=='ArrowUp' && e.key!=='ArrowDown' && e.key!=='ArrowLeft' && e.key!=='ArrowRight') return;
@@ -4649,259 +5124,222 @@ document.getElementById('editor-wrap').addEventListener('beforeinput', (e)=>{
       && document.activeElement.closest('.content[contenteditable="true"]');
     if(!focusEl) return;
 
-    const sel = window.getSelection();
-    if(!sel || sel.rangeCount===0) return;
-
-    let curNode, curOffset;
-    // Whether the *existing* selection (if any) already spans more than
-    // one line. If it does, native Left/Right handling can't be trusted
-    // even for a move that wouldn't itself cross a line boundary -- the
-    // browser has no notion of "the other end lives in a different
-    // contenteditable div" and tends to just drop that end rather than
-    // preserve it, collapsing the selection back onto a single line. So
-    // once a selection is already cross-line, every further Left/Right
-    // press has to be handled here too, not just the ones that cross a
-    // new boundary.
-    let alreadyCrossLine;
-    if(sel.isCollapsed){
-      // Nothing selected yet: this press starts a fresh selection,
-      // anchored at wherever the caret currently sits (same as native
-      // shift+arrow).
-      const range = sel.getRangeAt(0);
-      anchorNode = range.startContainer; anchorOffset = range.startOffset;
-      anchorCol = focusEl.dataset.col;
-      curNode = anchorNode; curOffset = anchorOffset;
-      alreadyCrossLine = false;
-    } else if(anchorNode && anchorCol === focusEl.dataset.col){
-      // Continuing an existing selection (started here by an earlier
-      // shift+arrow press, a mouse drag, or a shift+click): find the
-      // *other* end -- the one currently moving -- by checking which of
-      // the Selection's two ends matches our tracked, never-moving
-      // anchor. This can't just always be sel.focusNode: extendToPoint
-      // always passes its two endpoints to setBaseAndExtent in document
-      // order (see the comment there), so which of anchorNode/focusNode
-      // holds our fixed anchor vs. the moving end flips depending on
-      // whether the selection is extending forward or backward from it.
-      if(isSamePoint(sel.anchorNode, sel.anchorOffset, anchorNode, anchorOffset)){
-        curNode = sel.focusNode; curOffset = sel.focusOffset;
-      } else {
-        curNode = sel.anchorNode; curOffset = sel.anchorOffset;
-      }
-      const selAnchorEl = closestContentEl(sel.anchorNode);
-      const selFocusEl = closestContentEl(sel.focusNode);
-      alreadyCrossLine = !selAnchorEl || !selFocusEl || selAnchorEl !== selFocusEl;
+    let col, anchor, focus;
+    if(state.sel){
+      col = state.sel.col;
+      anchor = {lineIdx: state.sel.anchor.lineIdx, charOffset: state.sel.anchor.charOffset};
+      focus  = {lineIdx: state.sel.focus.lineIdx,  charOffset: state.sel.focus.charOffset};
     } else {
-      return; // a selection exists but isn't one we're tracking here (e.g. spans columns) -- leave it to the browser
+      // No model selection yet: start from the native caret / single-line selection.
+      const sel = window.getSelection();
+      if(!sel || sel.rangeCount === 0) return;
+      const fEl = closestContentEl(sel.focusNode);
+      if(!fEl) return;
+      col = fEl.dataset.col;
+      const fIdx = parseInt(fEl.dataset.lineIdx, 10);
+      if(Number.isNaN(fIdx)) return;
+      focus = {lineIdx: fIdx, charOffset: charOffsetInEl(fEl, sel.focusNode, sel.focusOffset)};
+      if(sel.isCollapsed){
+        anchor = {lineIdx: focus.lineIdx, charOffset: focus.charOffset};
+      } else {
+        const aEl = closestContentEl(sel.anchorNode);
+        const aIdx = aEl ? parseInt(aEl.dataset.lineIdx, 10) : NaN;
+        if(!aEl || aEl.dataset.col !== col || Number.isNaN(aIdx)) return;
+        anchor = {lineIdx: aIdx, charOffset: charOffsetInEl(aEl, sel.anchorNode, sel.anchorOffset)};
+      }
     }
 
-    const curEl = closestContentEl(curNode);
-    if(!curEl) return;
-    const col = curEl.dataset.col;
-    const container = document.getElementById('lines-' + col);
-    if(!container) return;
-    // Only the real (non-gap) lines in this column have a .content
-    // element, in top-to-bottom order, so stepping through this list
-    // already skips gap markers correctly (same as plain Up/Down above).
-    const allContents = Array.from(container.querySelectorAll('.content[contenteditable="true"]'));
-    const curIdx = allContents.indexOf(curEl);
-    if(curIdx === -1) return;
+    const lines = getColLines(col);
+    const last = lines.length - 1;
+    if(last < 0) return;
+    let lineIdx = Math.max(0, Math.min(focus.lineIdx, last));
+    let len = (lines[lineIdx] || '').length;
+    let charOffset = Math.min(focus.charOffset, len);
 
-    let targetEl = curEl, targetOffset;
-
-    if(e.key === 'ArrowLeft' || e.key === 'ArrowRight'){
-      const charOffset = charOffsetInEl(curEl, curNode, curOffset);
-      if(e.key === 'ArrowRight'){
-        if(charOffset < curEl.textContent.length){
-          if(!alreadyCrossLine) return; // simple in-line extension: native already handles this correctly
-          targetOffset = charOffset + 1; // still cross-line elsewhere -- must keep handling it ourselves to preserve that other end
-        } else if(curIdx+1 < allContents.length){
-          targetEl = allContents[curIdx+1];
-          targetOffset = 0;
-        } else {
-          if(alreadyCrossLine) e.preventDefault(); // nothing further to extend to, but don't let native touch a cross-line selection
-          return;
-        }
-      } else {
-        if(charOffset > 0){
-          if(!alreadyCrossLine) return; // simple in-line extension: native already handles this correctly
-          targetOffset = charOffset - 1;
-        } else if(curIdx-1 >= 0){
-          targetEl = allContents[curIdx-1];
-          targetOffset = targetEl.textContent.length;
-        } else {
-          if(alreadyCrossLine) e.preventDefault();
-          return;
-        }
-      }
-    } else {
-      const targetIdx = e.key==='ArrowDown' ? curIdx+1 : curIdx-1;
-      if(targetIdx < 0 || targetIdx >= allContents.length){
-        if(alreadyCrossLine) e.preventDefault();
-        return; // already at the first/last line
-      }
-      targetEl = allContents[targetIdx];
-      const charOffset = charOffsetInEl(curEl, curNode, curOffset);
-      targetOffset = Math.min(charOffset, targetEl.textContent.length);
+    switch(e.key){
+      case 'ArrowLeft':
+        if(charOffset > 0) charOffset--;
+        else if(lineIdx > 0){ lineIdx--; charOffset = (lines[lineIdx] || '').length; }
+        break;
+      case 'ArrowRight':
+        if(charOffset < len) charOffset++;
+        else if(lineIdx < last){ lineIdx++; charOffset = 0; }
+        break;
+      case 'ArrowUp':
+        if(lineIdx > 0){ lineIdx--; charOffset = Math.min(charOffset, (lines[lineIdx] || '').length); }
+        else charOffset = 0;                                  // first line: select to its start
+        break;
+      case 'ArrowDown':
+        if(lineIdx < last){ lineIdx++; charOffset = Math.min(charOffset, (lines[lineIdx] || '').length); }
+        else charOffset = len;                                // last line: select to its end
+        break;
     }
 
     e.preventDefault();
-    const target = nodeOffsetForCharOffset(targetEl, targetOffset);
-    extendToPoint(target.node, target.offset);
-
-    // Scroll the target line into view within its own pane if needed,
-    // same as plain (non-shift) Up/Down navigation above.
-    const paneScroll = container.parentElement;
-    const lineEl = targetEl.closest('.line');
-    if(paneScroll && lineEl){
-      const scrollRect = paneScroll.getBoundingClientRect();
-      const lineRect = lineEl.getBoundingClientRect();
-      if(lineRect.top < scrollRect.top){
-        paneScroll.scrollTop -= (scrollRect.top - lineRect.top);
-      } else if(lineRect.bottom > scrollRect.bottom){
-        paneScroll.scrollTop += (lineRect.bottom - scrollRect.bottom);
-      }
-    }
+    ensureLineVisible(col, lineIdx);
+    applySelection(col, anchor, {lineIdx, charOffset});
   });
 })();
 
-/* When a selection spans multiple lines, the DOM range can pass through
-   sibling elements sitting between/after the .content divs -- namely each
-   line's line-number cell and its merge/delete action buttons -- so a
-   plain browser copy would include their glyphs in the clipboard text.
-   Rebuild the copied text from just the .content elements' own text
-   (respecting the exact partial-line boundaries of the selection) instead
-   of trusting the browser's default serialization of the raw DOM range. */
+/* When a selection spans multiple lines, the browser's own serialization of
+   it can include sibling elements sitting between the .content divs (line
+   numbers, merge/delete buttons) -- and with virtual scrolling most of the
+   selected rows are not even in the DOM. So the clipboard text is never read
+   from the DOM: it is cut straight out of state.cols[col].lines using the
+   selection's start / end positions. */
 function closestContentEl(node){
   if(!node) return null;
   const el = node.nodeType === 1 ? node : node.parentElement;
   return el ? el.closest('.content[contenteditable="true"]') : null;
 }
 
-/* Build the plain-text clipboard contents for a selection that starts in
-   startEl and ends in endEl (both within the same column's line list),
-   respecting the exact partial-line boundaries of range. Shared by the
-   copy and cut handlers below. Returns null if startEl/endEl can't be
-   located in that column's line list. */
-function buildMultiLineClipboardText(range, startEl, endEl){
-  const col = startEl.dataset.col;
-  const container = document.getElementById('lines-' + col);
-  if(!container) return null;
-  const allContents = Array.from(container.querySelectorAll('.content[contenteditable="true"]'));
-  const startIdx = allContents.indexOf(startEl);
-  const endIdx = allContents.indexOf(endEl);
-  if(startIdx === -1 || endIdx === -1) return null;
-  const lo = Math.min(startIdx, endIdx), hi = Math.max(startIdx, endIdx);
-
-  const lines = [];
-  for(let i = lo; i <= hi; i++){
-    const el = allContents[i];
-    const lineRange = document.createRange();
-    // range.startContainer/endContainer are always in document order
-    // (earlier point first) regardless of which direction the user
-    // dragged, so no extra swapping is needed here.
-    if(i === startIdx) lineRange.setStart(range.startContainer, range.startOffset);
-    else lineRange.setStart(el, 0);
-    if(i === endIdx) lineRange.setEnd(range.endContainer, range.endOffset);
-    else lineRange.setEnd(el, el.childNodes.length);
-    lines.push(lineRange.toString());
-  }
-  return lines.join('\n');
+/* Plain text of the selection { col, selStart, selEnd } ({lineIdx, charOffset} pairs):
+   the tail of the first line, every full line in between, the head of the last line, joined
+   with '\n'. Only needs the lines array, so a selection of tens of thousands of lines is as
+   cheap as a selection of two. Shared by the copy, cut and context-menu handlers. Returns null
+   if there is nothing valid to extract. */
+function buildMultiLineClipboardText(selRange){
+  if(!selRange) return null;
+  const lines = getColLines(selRange.col);
+  const last = lines.length - 1;
+  if(last < 0) return null;
+  const sIdx = Math.max(0, Math.min(selRange.selStart.lineIdx, last));
+  const eIdx = Math.max(sIdx, Math.min(selRange.selEnd.lineIdx, last));
+  const head = lines[sIdx] || '';
+  if(sIdx === eIdx) return head.slice(selRange.selStart.charOffset, selRange.selEnd.charOffset);
+  const parts = [head.slice(selRange.selStart.charOffset)];
+  for(let i = sIdx + 1; i < eIdx; i++) parts.push(lines[i]);
+  parts.push((lines[eIdx] || '').slice(0, selRange.selEnd.charOffset));
+  return parts.join('\n');
 }
 
+/* Synchronous clipboard write that also works where navigator.clipboard is unavailable
+   (e.g. a page opened from file://). Returns true on success. */
+let modelClipboardBusy = false;   // the helper textarea briefly takes focus; that must not end the selection
+function clipboardCopyViaTextarea(text){
+  modelClipboardBusy = true;
+  const prev = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try{ ok = document.execCommand('copy'); }catch(err){ ok = false; }
+  document.body.removeChild(ta);
+  if(prev && prev.focus) prev.focus({preventScroll:true});
+  modelClipboardBusy = false;
+  if(state.sel) syncNativeSelectionForModel();
+  return ok;
+}
+function writeClipboardText(text){
+  if(clipboardCopyViaTextarea(text)) return Promise.resolve(true);
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    return navigator.clipboard.writeText(text).then(()=>true, ()=>false);
+  }
+  return Promise.resolve(false);
+}
+function lineCountOf(text){ let n = 1; for(let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) n++; return n; }
+
 document.getElementById('editor-wrap').addEventListener('copy', (e)=>{
-  const sel = window.getSelection();
-  if(!sel || sel.rangeCount === 0 || sel.isCollapsed) return; // nothing selected; let default copy happen
-  const range = sel.getRangeAt(0);
-
-  const startEl = closestContentEl(range.startContainer);
-  const endEl = closestContentEl(range.endContainer);
-  // Only take over for selections that live inside our editable lines and
-  // stay within a single column; anything else falls back to the browser's
-  // normal copy behavior untouched.
-  if(!startEl || !endEl || startEl.dataset.col !== endEl.dataset.col) return;
-
-  const text = buildMultiLineClipboardText(range, startEl, endEl);
+  const r = getClipboardSelection();
+  // Only take over for multi-line selections (model, or native across rows); a selection inside
+  // one row falls back to the browser's normal copy behavior untouched.
+  if(!r) return;
+  const text = buildMultiLineClipboardText(r);
   if(text === null) return;
   e.clipboardData.setData('text/plain', text);
   e.preventDefault();
 });
 
-/* Right-click on a selection that spans multiple lines: because each line
-   lives in its own separate contenteditable div, a known Chromium quirk
-   with this kind of cross-element selection leaves the native right-click
-   menu's "Copy" item disabled -- greyed out and unresponsive -- specifically
-   when the selection's edge sits at the very front (column 0) of one of
-   those divs, even though the selection itself is perfectly valid and the
-   'copy' handler above would reconstruct its text correctly. Since that
-   menu item's enabled/disabled state isn't something we can control, write
-   the correct text to the clipboard ourselves right as the menu opens --
-   a right-click is a genuine user gesture, so the Clipboard API is allowed
-   here -- so copying works regardless of whether "Copy" itself is greyed
-   out. A single-line selection is left alone; the browser's native Copy
-   already works fine there. */
+/* Right-click on a multi-line selection: the native menu's Copy item is not
+   something we can control (it depends on the browser's own idea of the
+   selection), so write the correct text to the clipboard ourselves right as
+   the menu opens -- a right-click is a genuine user gesture, so the Clipboard
+   API is allowed here. The text comes from state.cols[col].lines, so it is
+   complete no matter how many of the selected rows are painted. A
+   single-line selection is left alone; the browser's native Copy already
+   works fine there. */
 document.getElementById('editor-wrap').addEventListener('contextmenu', (e)=>{
-  const sel = window.getSelection();
-  if(!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-  const range = sel.getRangeAt(0);
-
-  const startEl = closestContentEl(range.startContainer);
-  const endEl = closestContentEl(range.endContainer);
-  if(!startEl || !endEl || startEl.dataset.col !== endEl.dataset.col || startEl === endEl) return;
-
-  const text = buildMultiLineClipboardText(range, startEl, endEl);
+  const r = getClipboardSelection();
+  if(!r || r.selStart.lineIdx === r.selEnd.lineIdx) return;
+  const text = buildMultiLineClipboardText(r);
   if(text === null) return;
   if(navigator.clipboard && navigator.clipboard.writeText){
     navigator.clipboard.writeText(text).catch(()=>{ /* ignore -- native Copy still works if it's actually enabled */ });
+  } else {
+    clipboardCopyViaTextarea(text);
   }
 });
 
-/* Cut (Ctrl+X) over a selection spanning multiple lines: same reasoning
-   as copy above for what goes on the clipboard, then remove the selected
-   text via replaceCrossLineSelection since the browser can't natively
-   delete across separate per-line contenteditable divs (see the keydown/
-   beforeinput handlers above). A selection confined to a single line is
-   left to the browser's own native cut, which already works fine. */
+/* Cut (menu item / native Cut event) over a multi-line selection: the same text goes on the
+   clipboard as for copy, then the selected range is removed from state.cols[col].lines via
+   replaceCrossLineSelection. A selection confined to a single line is left to the browser's
+   own native cut, which already works fine. */
 document.getElementById('editor-wrap').addEventListener('cut', (e)=>{
-  const sel = window.getSelection();
-  if(!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-  const range = sel.getRangeAt(0);
-
-  const startEl = closestContentEl(range.startContainer);
-  const endEl = closestContentEl(range.endContainer);
-  if(!startEl || !endEl || startEl.dataset.col !== endEl.dataset.col || startEl === endEl) return;
-
-  const text = buildMultiLineClipboardText(range, startEl, endEl);
+  const r = getClipboardSelection();
+  if(!r || r.selStart.lineIdx === r.selEnd.lineIdx) return;
+  const text = buildMultiLineClipboardText(r);
   if(text === null) return;
   e.clipboardData.setData('text/plain', text);
   e.preventDefault();
   replaceCrossLineSelection('');
 });
 
+/* Ctrl+C / Ctrl+X while a model selection is active: key presses are handled here directly, so
+   they do not depend on the browser firing a copy/cut event for a selection that only exists in
+   the data layer (e.g. when the focused row is empty). The text is only removed by a cut once
+   it is really on the clipboard. */
+document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
+  if(!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  const k = (e.key || '').toLowerCase();
+  if(k !== 'c' && k !== 'x') return;
+  if(!state.sel) return;                       // other selections go through the copy / cut events above
+  const r = getModelSelRange();
+  const text = r ? buildMultiLineClipboardText(r) : null;
+  if(text === null) return;
+  e.preventDefault();
+  const n = lineCountOf(text);
+  writeClipboardText(text).then(ok=>{
+    if(!ok){ setStatus(k === 'x' ? 'Cut failed: clipboard is not available' : 'Copy failed: clipboard is not available', true); return; }
+    if(k === 'x'){
+      if(replaceCrossLineSelection('')) setStatus(`Cut ${n} lines`);
+    } else {
+      setStatus(`Copied ${n} lines`);
+    }
+  });
+});
+
 /* Ctrl+A / Cmd+A: each line lives in its own separate contenteditable
    div, so the browser's native "select all" only ever reaches the single
-   div that currently has focus. Intercept it here and build a selection
-   that spans from the very first line's content to the very last line's
-   content in that same column, so it behaves like selecting the whole
-   file instead of just one line. */
+   div that currently has focus. Intercept it here and set the model
+   selection to the whole column -- from {lineIdx: 0, charOffset: 0} to the end of the
+   last line -- without touching the DOM: it does not matter that only a
+   few hundred of the rows exist right now, the rest are highlighted as
+   they scroll into view. */
 document.getElementById('editor-wrap').addEventListener('keydown', (e)=>{
   if((e.key !== 'a' && e.key !== 'A') || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
   const el = e.target.closest && e.target.closest('.content[contenteditable="true"]');
   if(!el) return;
 
   const col = el.dataset.col;
-  const container = document.getElementById('lines-' + col);
-  if(!container) return;
-  const allContents = Array.from(container.querySelectorAll('.content[contenteditable="true"]'));
-  if(!allContents.length) return;
+  const lines = getColLines(col);
+  if(!lines.length) return;
 
   e.preventDefault();
-  const first = allContents[0];
-  const last = allContents[allContents.length - 1];
-  const sel = window.getSelection();
-  if(!sel) return;
-  try{
-    sel.setBaseAndExtent(first, 0, last, last.childNodes.length);
-  }catch(err){ /* ignore */ }
+  const lastIdx = lines.length - 1;
+  applySelection(col,
+    {lineIdx: 0, charOffset: 0},
+    {lineIdx: lastIdx, charOffset: (lines[lastIdx] || '').length});
+});
+
+/* Focus moving anywhere except a row of the selected column (a path box, another pane, ...)
+   ends a multi-line selection. */
+document.addEventListener('focusin', (e)=>{
+  if(!state.sel || modelClipboardBusy) return;
+  const c = e.target && e.target.closest ? e.target.closest('.content[contenteditable="true"]') : null;
+  if(!c || c.dataset.col !== state.sel.col) clearModelSelection();
 });
 
 /* Click on gutter -> jump to proportional file position
@@ -4928,8 +5366,7 @@ function setupGutterClicks(){
         const idx = state.diffBlocks.findIndex(b=> startRow>=b.start && startRow<=b.end);
         if(idx>=0){
           state.currentDiffIndex = idx;
-          render();
-          scrollToRow(startRow);
+          scrollToRow(startRow, true);
           updateDiffCounter();
           setStatus(`Jumped to diff ${idx+1} / ${state.diffBlocks.length}`);
           return;
@@ -4955,8 +5392,8 @@ function setupGutterClicks(){
         ? ['scroll-left','scroll-mid','scroll-right']
         : ['scroll-left','scroll-right'];
       ids.forEach(id=>{ document.getElementById(id).scrollTop = newScrollTop; });
+      refreshViewport(true);
       updateGutterViewport();
-      render();
       updateDiffCounter();
       setStatus(`Jumped to ${Math.round(ratio*100)}% of file`);
     });
@@ -5014,8 +5451,9 @@ window.addEventListener('beforeunload', (e)=>{
 // Re-measure column widths and re-render gutters when window is resized
 window.addEventListener('resize', ()=>{
   equalizeColumnWidths();
-  rebuildColumnLayouts();
   renderGutters();
+  // The visible height changed: repaint the window (skipped while the text panes are hidden).
+  if(!document.body.classList.contains('dir-mode')) refreshViewport(true);
 });
 
 /* ======================================================================
@@ -5140,6 +5578,7 @@ window.addEventListener('resize', ()=>{
     $('mode-text').setAttribute('aria-pressed', String(dc.view === 'text'));
     $('mode-dir').setAttribute('aria-pressed', String(dc.view === 'dir'));
     setStatus(dc.view === 'dir' ? 'Directory Compare' : 'Text Compare');
+    notifyTabLabels();
   }
 
   /* ---------- Selecting a directory ---------- */
@@ -5621,6 +6060,7 @@ window.addEventListener('resize', ()=>{
     nameEl.value = s.name || '';                      // the field shows the directory name only; the tooltip adds the details
     nameEl.title = s.name ? (info ? `${s.name}\n${info}` : s.name) : '';
     updateColumnState();
+    notifyTabLabels();
   }
 
   // Shows what each column is doing right now, centred in its own content area.
@@ -6783,6 +7223,7 @@ window.addEventListener('resize', ()=>{
     paintRows(true);
     setStatus(three ? 'Switched to 3-way directory compare' : 'Switched to 2-way directory compare');
     maybeAutoCompare();
+    notifyTabLabels();
   }
 
   function setSwapTargets(){
@@ -7029,7 +7470,13 @@ window.addEventListener('resize', ()=>{
       }
     }
   }
-  setInterval(refreshLabels, 300);
+  // Event-driven: coalesce multiple notifications within the same frame so typing doesn't recompute on every keystroke
+  let labelQueued = false;
+  function scheduleRefreshLabels(){
+    if(labelQueued) return;
+    labelQueued = true;
+    requestAnimationFrame(()=>{ labelQueued = false; refreshLabels(); });
+  }
 
   function capture(t){
     try{ flushPendingEdits(); }catch(_){ /* nothing pending */ }
@@ -7114,7 +7561,7 @@ window.addEventListener('resize', ()=>{
     if(dc.view === 'dir') return !(dc.mode === '3way' ? COLS : ['left', 'right']).some(sd => dc[sd].name);
     return !COLS.some(c => { const cs = state.cols[c]; return cs.userLoaded || cs.fullPath || cs.text; });
   }
-  window.TabsApi = { openTextTab: () => addTab('text'), addTab, isBlank };
+  window.TabsApi = { openTextTab: () => addTab('text'), addTab, isBlank, refreshLabels: scheduleRefreshLabels };
 
   bar.addEventListener('click', (e) => {
     if(e.target.closest('#tab-add')){ addTab(); return; }
