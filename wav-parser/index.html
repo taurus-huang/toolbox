@@ -401,6 +401,7 @@
       background-color: var(--bg-header);
       border-bottom: 1px solid var(--border-color);
       flex-shrink: 0;
+      min-height: 41px; /* keeps both panel headers the same height */
     }
 
     .panel-title {
@@ -718,10 +719,20 @@
       min-width: 520px;
     }
 
+    /* The panel body has no top padding so the sticky header sits flush at the top */
+    #hexPanelBody {
+      padding-top: 0;
+      overflow-anchor: none; /* scroll position is corrected manually when blocks are added/removed */
+    }
+
     .hex-header-row {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background-color: var(--bg-app);
       display: flex;
       align-items: center;
-      padding: 4px 8px;
+      padding: 16px 8px 4px;
       color: var(--text-muted);
       border-bottom: 1px solid var(--border-color);
       margin-bottom: 4px;
@@ -1000,16 +1011,6 @@
       <section class="panel panel-right" id="rightPanel">
         <div class="panel-header">
           <div class="panel-title">Binary Hex & ASCII Inspector</div>
-          <div class="hex-range-controls">
-            <label for="windowSizeSelect" style="font-size: 12px; color: var(--text-secondary);">View Window:</label>
-            <select id="windowSizeSelect" class="range-select" disabled>
-              <option value="4096" selected>First 4 KB (4,096 B)</option>
-              <option value="16384">First 16 KB (16,384 B)</option>
-              <option value="65536">First 64 KB (65,536 B)</option>
-              <option value="262144">First 256 KB (262,144 B)</option>
-              <option value="all">Full File (May be slow if large)</option>
-            </select>
-          </div>
         </div>
         <div class="hex-toolbar" id="hexToolbar" style="display: none;">
           <span id="hexRangeLabel" style="font-family: var(--font-mono); color: var(--text-secondary);">Showing 0x00000000 - 0x00000000</span>
@@ -2132,6 +2133,9 @@
      * UI Controller & Bidirectional State Manager
      * ==========================================================================
      */
+    // Largest virtual height (px) given to the hex scroll area (browsers cap element heights)
+    const HEX_MAX_VIRTUAL_PX = 12000000;
+
     const AppController = {
       state: {
         buffer: null,
@@ -2141,6 +2145,10 @@
         selectedRange: null, // { start, end, label }
         windowStart: 0,
         windowSize: 4096,
+        windowEnd: 0, // end (exclusive) of the rows currently rendered in the hex view
+        topPx: 0,     // height of the spacer above the rendered rows
+        rowH: 22.6,   // measured height of one hex row
+        vScale: 1,    // < 1 only when the file is too large for a 1:1 scroll height
         userResized: false // true once the split bar was dragged by hand
       },
 
@@ -2167,7 +2175,6 @@
           inspectorStatus: document.getElementById("inspectorStatus"),
           expandAllBtn: document.getElementById("expandAllBtn"),
           collapseAllBtn: document.getElementById("collapseAllBtn"),
-          windowSizeSelect: document.getElementById("windowSizeSelect"),
           emptyState: document.getElementById("emptyState"),
           treeContainer: document.getElementById("treeContainer"),
           hexToolbar: document.getElementById("hexToolbar"),
@@ -2239,15 +2246,14 @@
           document.querySelectorAll(".tree-node:not(.root)").forEach((node) => node.classList.add("collapsed"));
         });
 
-        // Hex View Window Size Selector
-        this.dom.windowSizeSelect.addEventListener("change", (e) => {
-          const val = e.target.value;
-          this.state.windowSize = val === "all" ? this.state.uint8View.length : parseInt(val, 10);
-          this.renderHexView();
-          if (this.state.selectedRange) {
-            this.applyHexSelectionHighlight(this.state.selectedRange.start, this.state.selectedRange.end, false);
-          }
-        });
+        // Endless scrolling: load the previous / next block when the view nears an edge
+        this.dom.hexPanelBody.addEventListener("scroll", () => {
+          if (this.hexRaf) return;
+          this.hexRaf = requestAnimationFrame(() => {
+            this.hexRaf = 0;
+            this.checkHexEdges();
+          });
+        }, { passive: true });
 
         this.bindResizerEvents();
       },
@@ -2407,8 +2413,7 @@
         this.state.selectedRange = null;
         this.state.windowStart = 0;
 
-        // Reset view window default to 4KB for optimal performance on large files
-        this.dom.windowSizeSelect.value = "4096";
+        // Rows are loaded in blocks of 4 KB for optimal performance on large files
         this.state.windowSize = Math.min(4096, this.state.uint8View.length);
 
         this.buildByteLookupMap();
@@ -2423,7 +2428,6 @@
         this.dom.hexToolbar.style.display = "flex";
         this.dom.expandAllBtn.disabled = false;
         this.dom.collapseAllBtn.disabled = false;
-        this.dom.windowSizeSelect.disabled = false;
         this.dom.inspectorStatus.textContent = `Loaded ${fileName} (${FormatUtils.formatBytes(arrayBuffer.byteLength)}) — Click any field or hex byte`;
       },
 
@@ -2558,22 +2562,17 @@
         return nodeEl;
       },
 
-      renderHexView() {
+      renderHexView(skipEdgeCheck = false) {
         const bytes = this.state.uint8View;
         if (!bytes) return;
+        const st = this.state;
 
-        const startOffset = this.state.windowStart;
-        const endOffset = Math.min(bytes.length, startOffset + this.state.windowSize);
+        const startOffset = st.windowStart;
+        const endOffset = Math.min(bytes.length, startOffset + st.windowSize);
+        st.windowEnd = endOffset;
         const container = this.dom.hexContainer;
 
-        this.dom.hexRangeLabel.textContent = `Showing ${FormatUtils.toHex(startOffset, 8)} - ${FormatUtils.toHex(Math.max(0, endOffset - 1), 8)} of ${bytes.length.toLocaleString()} bytes`;
-        this.dom.hexWarningLabel.textContent = endOffset < bytes.length
-          ? `Showing window slice for smooth performance (${(bytes.length - endOffset).toLocaleString()} bytes remaining)`
-          : "Full file loaded in Hex view";
-
-        const fragment = document.createDocumentFragment();
-
-        // Column Header Row
+        // Column Header Row (sticky: stays at the top while scrolling)
         const headerRow = document.createElement("div");
         headerRow.className = "hex-header-row";
         let headerColsHtml = "";
@@ -2588,9 +2587,59 @@
           <div class="hex-bytes-col">${headerColsHtml}</div>
           <div class="hex-ascii-col">ASCII</div>
         `;
-        fragment.appendChild(headerRow);
 
-        for (let rowOffset = startOffset; rowOffset < endOffset; rowOffset += 16) {
+        // Layout: header | top spacer | rendered rows | bottom spacer.
+        // The spacers make the vertical scroll bar represent the whole file.
+        const topSp = document.createElement("div");
+        const rowsEl = document.createElement("div");
+        const bottomSp = document.createElement("div");
+        rowsEl.appendChild(this.buildHexRows(startOffset, endOffset));
+
+        container.innerHTML = "";
+        container.append(headerRow, topSp, rowsEl, bottomSp);
+        this.hexHeaderEl = headerRow;
+        this.hexTopSp = topSp;
+        this.hexRowsEl = rowsEl;
+        this.hexBottomSp = bottomSp;
+
+        // Measure the real row height and derive the 1:1 (or scaled) virtual height
+        const rowCount = rowsEl.children.length;
+        if (rowCount > 0) {
+          st.rowH = rowsEl.getBoundingClientRect().height / rowCount;
+        }
+        const totalRows = Math.ceil(bytes.length / 16);
+        const natural = totalRows * st.rowH;
+        st.vScale = natural > HEX_MAX_VIRTUAL_PX ? HEX_MAX_VIRTUAL_PX / natural : 1;
+
+        st.topPx = startOffset > 0 ? (startOffset / 16) * st.rowH * st.vScale : 0;
+        this.applySpacers();
+        this.dom.hexPanelBody.scrollTo({ top: st.topPx, behavior: "instant" });
+
+        this.updateHexLabels();
+        // If the window starts mid-file, pre-load the previous block so the user can scroll up
+        if (!skipEdgeCheck) this.checkHexEdges();
+      },
+
+      // Sets the spacer heights so that header + spacers + rows add up to the whole file
+      applySpacers() {
+        const st = this.state;
+        const total = st.uint8View.length;
+        const rowsH = this.hexRowsEl.getBoundingClientRect().height;
+        const virtualTotal = Math.min(Math.ceil(total / 16) * st.rowH, HEX_MAX_VIRTUAL_PX);
+        this.hexTopSp.style.height = `${st.topPx}px`;
+        const bottom = st.windowEnd < total ? Math.max(0, virtualTotal - st.topPx - rowsH) : 0;
+        this.hexBottomSp.style.height = `${bottom}px`;
+      },
+
+      /**
+       * Builds the hex rows for byte range [start, end) (start is 16-byte aligned)
+       */
+      buildHexRows(start, end) {
+        const bytes = this.state.uint8View;
+        const fileEnd = bytes.length;
+        const fragment = document.createDocumentFragment();
+
+        for (let rowOffset = start; rowOffset < end; rowOffset += 16) {
           const rowEl = document.createElement("div");
           rowEl.className = "hex-row";
 
@@ -2618,7 +2667,7 @@
             const asciiSpan = document.createElement("span");
             asciiSpan.className = "ascii-char";
 
-            if (byteIdx < endOffset) {
+            if (byteIdx < fileEnd) {
               const val = bytes[byteIdx];
               const fieldInfo = this.getFieldAtOffset(byteIdx);
               const hlClass = fieldInfo ? `hl-${fieldInfo.category}` : "";
@@ -2653,9 +2702,156 @@
           rowEl.appendChild(asciiCol);
           fragment.appendChild(rowEl);
         }
+        return fragment;
+      },
 
-        container.innerHTML = "";
-        container.appendChild(fragment);
+      updateHexLabels() {
+        const total = this.state.uint8View.length;
+        const start = this.state.windowStart;
+        const end = this.state.windowEnd;
+        this.dom.hexRangeLabel.textContent = `Showing ${FormatUtils.toHex(start, 8)} - ${FormatUtils.toHex(Math.max(0, end - 1), 8)} of ${total.toLocaleString()} bytes`;
+
+        if (start === 0 && end >= total) {
+          this.dom.hexWarningLabel.textContent = "Full file loaded in Hex view";
+        } else if (start === 0) {
+          this.dom.hexWarningLabel.textContent = `Showing window slice for smooth performance (${(total - end).toLocaleString()} bytes remaining)`;
+        } else {
+          const parts = [`${start.toLocaleString()} bytes before`];
+          if (end < total) parts.push(`${(total - end).toLocaleString()} bytes after`);
+          this.dom.hexWarningLabel.textContent = `Showing window slice for smooth performance (${parts.join(", ")})`;
+        }
+      },
+
+      reapplyHexSelection() {
+        const sel = this.state.selectedRange;
+        if (sel) this.applyHexSelectionHighlight(sel.start, sel.end, false);
+      },
+
+      /**
+       * Appends the next block below the rendered rows; drops the oldest rows at the top
+       * when too many rows are in the DOM. Returns true if anything changed.
+       */
+      extendHexDown() {
+        const st = this.state;
+        const total = st.uint8View.length;
+        if (st.windowEnd >= total) return false;
+
+        const rowsEl = this.hexRowsEl;
+        const newEnd = Math.min(total, st.windowEnd + st.windowSize);
+        rowsEl.appendChild(this.buildHexRows(st.windowEnd, newEnd));
+        st.windowEnd = newEnd;
+
+        const rowCount = rowsEl.children.length;
+        const maxRows = Math.ceil((st.windowSize * 3) / 16);
+        if (rowCount > maxRows) {
+          const removeRows = rowCount - Math.ceil((st.windowSize * 2) / 16);
+          const before = rowsEl.getBoundingClientRect().height;
+          for (let i = 0; i < removeRows; i++) rowsEl.firstElementChild.remove();
+          st.windowStart += removeRows * 16;
+          // the top spacer grows by exactly what was removed, so visible rows do not move
+          st.topPx += before - rowsEl.getBoundingClientRect().height;
+        }
+
+        this.applySpacers();
+        this.reapplyHexSelection();
+        this.updateHexLabels();
+        return true;
+      },
+
+      /**
+       * Inserts the previous block above the rendered rows (keeping the visible rows in place);
+       * drops the last rows when too many rows are in the DOM. Returns true if anything changed.
+       */
+      extendHexUp() {
+        const st = this.state;
+        if (st.windowStart <= 0) return false;
+
+        const body = this.dom.hexPanelBody;
+        const rowsEl = this.hexRowsEl;
+        const newStart = Math.max(0, st.windowStart - st.windowSize);
+        const before = rowsEl.getBoundingClientRect().height;
+        rowsEl.insertBefore(this.buildHexRows(newStart, st.windowStart), rowsEl.firstChild);
+        st.windowStart = newStart;
+        const added = rowsEl.getBoundingClientRect().height - before;
+
+        // Shrink the top spacer by the added height (never below 0; exactly 0 at the file start)
+        const desiredTop = newStart === 0 ? 0 : Math.max(0, st.topPx - added);
+        const shift = desiredTop + added - st.topPx;
+        st.topPx = desiredTop;
+
+        const rowCount = rowsEl.children.length;
+        const maxRows = Math.ceil((st.windowSize * 3) / 16);
+        if (rowCount > maxRows) {
+          const removeRows = rowCount - Math.ceil((st.windowSize * 2) / 16);
+          for (let i = 0; i < removeRows; i++) rowsEl.lastElementChild.remove();
+          st.windowEnd = Math.min(st.uint8View.length, st.windowStart + (rowCount - removeRows) * 16);
+        }
+
+        this.applySpacers();
+        if (shift !== 0) {
+          body.scrollTo({ top: body.scrollTop + shift, behavior: "instant" });
+        }
+        this.reapplyHexSelection();
+        this.updateHexLabels();
+        return true;
+      },
+
+      /**
+       * The scroll bar was moved far outside the rendered rows (e.g. dragged): render a new block
+       * around the position the scroll bar stands for.
+       */
+      jumpHexToScroll() {
+        const st = this.state;
+        const body = this.dom.hexPanelBody;
+        const totalRows = Math.ceil(st.uint8View.length / 16);
+        const v = body.scrollTop;
+        const row = Math.max(0, Math.min(totalRows - 1, Math.floor(v / (st.rowH * st.vScale))));
+        const blockRows = Math.ceil(st.windowSize / 16);
+        const lead = Math.floor(blockRows / 4);
+        const startRow = Math.max(0, Math.min(row - lead, Math.max(0, totalRows - blockRows)));
+
+        st.windowStart = startRow * 16;
+        this.renderHexView(true);
+        st.topPx = startRow === 0 ? 0 : Math.max(0, v - (row - startRow) * st.rowH);
+        this.applySpacers();
+        body.scrollTo({ top: st.topPx + (row - startRow) * st.rowH, behavior: "instant" });
+        this.reapplyHexSelection();
+      },
+
+      /**
+       * Loads the previous / next block when the scroll position gets close to either edge
+       */
+      checkHexEdges() {
+        if (this.hexBusy || !this.state.uint8View || !this.hexRowsEl) return;
+        const st = this.state;
+        const body = this.dom.hexPanelBody;
+        const margin = 400;
+        this.hexBusy = true;
+        try {
+          for (let i = 0; i < 4; i++) {
+            const rowsH = this.hexRowsEl.getBoundingClientRect().height;
+            const topGap = body.scrollTop - st.topPx;
+            const bottomGap = this.hexHeaderEl.offsetHeight + st.topPx + rowsH - (body.scrollTop + body.clientHeight);
+
+            // viewport is completely outside the rendered rows -> re-render around it
+            const farAbove = st.windowStart > 0 && topGap < -body.clientHeight;
+            const farBelow = st.windowEnd < st.uint8View.length && bottomGap < -body.clientHeight;
+            if (farAbove || farBelow) {
+              this.jumpHexToScroll();
+              break;
+            }
+
+            let changed = false;
+            if (topGap <= margin && this.extendHexUp()) {
+              changed = true;
+            } else if (bottomGap <= margin && this.extendHexDown()) {
+              changed = true;
+            }
+            if (!changed) break;
+          }
+        } finally {
+          this.hexBusy = false;
+        }
       },
 
       /**
@@ -2675,7 +2871,7 @@
         this.dom.inspectorStatus.textContent = `Selected: ${label} [${FormatUtils.toHex(start, 4)} - ${FormatUtils.toHex(end, 4)}]`;
 
         // If selected offset falls outside current Hex window, shift the window automatically
-        const currentEnd = this.state.windowStart + this.state.windowSize;
+        const currentEnd = this.state.windowEnd;
         if (start < this.state.windowStart || start >= currentEnd) {
           this.state.windowStart = Math.floor(start / 16) * 16;
           this.renderHexView();
