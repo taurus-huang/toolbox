@@ -2150,7 +2150,7 @@
       const infoVal = "Sample 440Hz Sine\0"; // 18 bytes (even)
       const listPayloadSize = 4 + 8 + infoVal.length; // "INFO" + "INAM" + size + string
 
-      const totalSize = 12 + (8 + 16) + (8 + listPayloadSize) + (8 + dataSize);
+      const totalSize = 12 + (8 + 16) + (8 + 4) + (8 + listPayloadSize) + (8 + dataSize);
       const buffer = new ArrayBuffer(totalSize);
       const view = new DataView(buffer);
 
@@ -2176,7 +2176,12 @@
       view.setUint16(pos, blockAlign, true); pos += 2;
       view.setUint16(pos, bitsPerSample, true); pos += 2;
 
-      // 3. LIST / INFO Chunk
+      // 3. fact Chunk (dwSampleLength = sample frames per channel)
+      writeStr("fact");
+      view.setUint32(pos, 4, true); pos += 4;
+      view.setUint32(pos, numSamples, true); pos += 4;
+
+      // 4. LIST / INFO Chunk
       writeStr("LIST");
       view.setUint32(pos, listPayloadSize, true); pos += 4;
       writeStr("INFO");
@@ -2184,7 +2189,7 @@
       view.setUint32(pos, infoVal.length, true); pos += 4;
       writeStr(infoVal);
 
-      // 4. data Chunk (440 Hz Left / 554.37 Hz Right Sine Wave)
+      // 5. data Chunk (440 Hz Left / 554.37 Hz Right Sine Wave)
       writeStr("data");
       view.setUint32(pos, dataSize, true); pos += 4;
 
