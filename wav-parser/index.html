@@ -567,6 +567,19 @@
       background-color: var(--bg-app);
     }
 
+    /* Nested chunks (children of RIFF, sub-chunks of LIST, cue points, ...) */
+    .tree-children > .tree-node {
+      margin: 6px 8px 6px 14px;
+    }
+
+    .tree-children > .tree-node:last-child {
+      margin-bottom: 8px;
+    }
+
+    .tree-node.root > .tree-node-header {
+      background-color: var(--bg-header);
+    }
+
     .field-row {
       display: grid;
       grid-template-columns: minmax(130px, 1.1fr) minmax(140px, 1.4fr) auto;
@@ -1043,7 +1056,29 @@
       ISFT: "Software",
       ISRC: "Source",
       ISRF: "Source Form",
-      ITCH: "Technician"
+      ITCH: "Technician",
+      ICNM: "Cinematographer",
+      ICNT: "Country",
+      IDIT: "Digitization Time",
+      IEDT: "Editor",
+      IFRM: "Total Parts",
+      ILNG: "Language",
+      IMUS: "Music By",
+      IPRO: "Producer",
+      IPRT: "Part",
+      ISMP: "SMPTE Time",
+      ITRK: "Track Number",
+      IWRI: "Writer"
+    };
+
+    /**
+     * Lookup table for RIFF LIST type IDs
+     */
+    const LIST_TYPES = {
+      INFO: "Info Tags",
+      adtl: "Associated Data List",
+      wavl: "Wave Data List",
+      exif: "Exif Metadata"
     };
 
     /**
@@ -1101,6 +1136,53 @@
         return result.trim();
       },
 
+      escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      },
+
+      // Decodes a (NUL-terminated) text field: UTF-8 first, Windows-1252 as fallback
+      readText(dataView, offset, length, multiline = false) {
+        const max = Math.min(dataView.byteLength, offset + length);
+        const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset + offset, Math.max(0, max - offset));
+        let n = bytes.indexOf(0);
+        if (n < 0) n = bytes.length;
+        const slice = bytes.subarray(0, n);
+        let text;
+        try {
+          text = new TextDecoder("utf-8", { fatal: true }).decode(slice);
+        } catch (e) {
+          text = new TextDecoder("windows-1252").decode(slice);
+        }
+        if (multiline) text = text.replace(/\r\n|\r|\n/g, " ⏎ ");
+        return text.replace(/[\u0000-\u001F\u007F]/g, " ").trim();
+      },
+
+      bytesToHex(dataView, offset, length) {
+        let out = "";
+        const max = Math.min(dataView.byteLength, offset + length);
+        for (let i = offset; i < max; i++) out += this.toRawHex(dataView.getUint8(i), 2);
+        return out;
+      },
+
+      midiNoteName(n) {
+        if (n > 127) return "out of MIDI range";
+        const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        return `${names[n % 12]}${Math.floor(n / 12) - 1}`;
+      },
+
+      formatClock(seconds) {
+        if (!isFinite(seconds) || seconds < 0) return "--:--:--";
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor((seconds % 3600) / 60);
+        const sec = seconds % 60;
+        return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${sec.toFixed(3).padStart(6, "0")}`;
+      },
+
       formatGuid(dataView, offset) {
         if (offset + 16 > dataView.byteLength) return "Invalid GUID";
         const d1 = this.toRawHex(dataView.getUint32(offset, true), 8);
@@ -1126,6 +1208,8 @@
         this.fileName = fileName;
         this.chunks = [];
         this.flatFields = [];
+        this.ds64 = null;          // RF64 64-bit sizes (filled by parseDs64Chunk)
+        this.sampleRateNum = 0;    // numeric sample rate from fmt (used by bext)
         this.summary = {
           fileName: fileName,
           fileSize: arrayBuffer.byteLength,
@@ -1157,32 +1241,39 @@
           throw new Error(`Invalid RIFF format "${formatId}". Expected "WAVE" at offset 0x0008.`);
         }
 
-        // Top-level RIFF Header Node
+        const totalBytes = this.view.byteLength;
+        const riffSizeText = (riffId === "RF64" && riffSize === 0xFFFFFFFF)
+          ? `0xFFFFFFFF (RF64 placeholder — actual size is in ds64)`
+          : `${riffSize.toLocaleString()} bytes (${FormatUtils.toHex(riffSize, 8)})`;
+
+        // Top-level RIFF node: it contains the whole file. The 12-byte header
+        // (ChunkID / ChunkSize / Format) are its own fields, and every other
+        // chunk (fmt, data, LIST, ...) is a child of this node.
         const riffNode = {
           id: "chunk_riff",
-          title: `RIFF Header (${riffId})`,
-          badge: "12 bytes",
+          title: `RIFF Chunk (${riffId} / ${formatId})`,
+          badge: FormatUtils.formatBytes(totalBytes),
           category: "riff",
           start: 0,
-          length: 12,
+          length: totalBytes,
           fields: [
             this.createField("ChunkID", `"${riffId}" (Big-Endian FourCC)`, 0, 4, "riff"),
-            this.createField("ChunkSize", `${riffSize.toLocaleString()} bytes (${FormatUtils.toHex(riffSize, 8)})`, 4, 4, "riff"),
+            this.createField("ChunkSize", riffSizeText, 4, 4, "riff"),
             this.createField("Format", `"${formatId}" (Big-Endian FourCC)`, 8, 4, "riff")
-          ]
+          ],
+          children: []
         };
         this.chunks.push(riffNode);
 
-        // Iterate through sub-chunks starting at offset 12
+        // Iterate through the chunks that live inside the RIFF chunk (starting at offset 12)
         let offset = 12;
-        const totalBytes = this.view.byteLength;
 
         while (offset + 8 <= totalBytes) {
           const chunkId = FormatUtils.readAscii(this.view, offset, 4);
-          const chunkSize = this.view.getUint32(offset + 4, true);
+          const rawSize = this.view.getUint32(offset + 4, true);
+          const chunkSize = this.resolveChunkSize(chunkId, rawSize);
           const payloadStart = offset + 8;
           const safePayloadLen = Math.min(chunkSize, Math.max(0, totalBytes - payloadStart));
-          const totalChunkLen = 8 + safePayloadLen;
 
           let parsedChunk;
           switch (chunkId) {
@@ -1190,7 +1281,7 @@
               parsedChunk = this.parseFmtChunk(offset, chunkSize, safePayloadLen);
               break;
             case "data":
-              parsedChunk = this.parseDataChunk(offset, chunkSize, safePayloadLen);
+              parsedChunk = this.parseDataChunk(offset, chunkSize, safePayloadLen, rawSize);
               break;
             case "fact":
               parsedChunk = this.parseFactChunk(offset, chunkSize, safePayloadLen);
@@ -1204,12 +1295,18 @@
             case "smpl":
               parsedChunk = this.parseSmplChunk(offset, chunkSize, safePayloadLen);
               break;
+            case "bext":
+              parsedChunk = this.parseBextChunk(offset, chunkSize, safePayloadLen);
+              break;
+            case "ds64":
+              parsedChunk = this.parseDs64Chunk(offset, chunkSize, safePayloadLen);
+              break;
             default:
               parsedChunk = this.parseGenericChunk(chunkId, offset, chunkSize, safePayloadLen);
               break;
           }
 
-          this.chunks.push(parsedChunk);
+          riffNode.children.push(parsedChunk);
 
           // RIFF chunks are word-aligned (padded by 1 byte if chunkSize is odd)
           const padding = chunkSize % 2 !== 0 ? 1 : 0;
@@ -1266,6 +1363,7 @@
           const audioFormat = this.view.getUint16(p, true);
           const numChannels = this.view.getUint16(p + 2, true);
           const sampleRate = this.view.getUint32(p + 4, true);
+          this.sampleRateNum = sampleRate;
           const byteRate = this.view.getUint32(p + 8, true);
           const blockAlign = this.view.getUint16(p + 12, true);
           const bitsPerSample = this.view.getUint16(p + 14, true);
@@ -1321,13 +1419,15 @@
         };
       }
 
-      parseDataChunk(offset, chunkSize, safeLen) {
+      parseDataChunk(offset, chunkSize, safeLen, rawSize = chunkSize) {
         const cat = "data";
         this.summary.dataSize = chunkSize;
 
         const fields = [
           this.createField("Subchunk2ID", `"data" (Audio Payload)`, offset, 4, cat),
-          this.createField("Subchunk2Size", `${chunkSize.toLocaleString()} bytes (${FormatUtils.formatBytes(chunkSize)})`, offset + 4, 4, cat)
+          this.createField("Subchunk2Size", rawSize === chunkSize
+            ? `${chunkSize.toLocaleString()} bytes (${FormatUtils.formatBytes(chunkSize)})`
+            : `${FormatUtils.toHex(rawSize, 8)} → ${chunkSize.toLocaleString()} bytes (${FormatUtils.formatBytes(chunkSize)}, 64-bit size from ds64)`, offset + 4, 4, cat)
         ];
 
         if (safeLen > 0) {
@@ -1372,28 +1472,93 @@
         };
       }
 
+      /* ------------------------------------------------------------------
+         Small helpers shared by the chunk parsers below
+         ------------------------------------------------------------------ */
+
+      // RF64: a 32-bit size of 0xFFFFFFFF means "see the 64-bit value in ds64"
+      resolveChunkSize(chunkId, rawSize) {
+        if (rawSize === 0xFFFFFFFF && this.ds64) {
+          if (chunkId === "data" && this.ds64.dataSize !== null) return this.ds64.dataSize;
+          if (this.ds64.table.has(chunkId)) return this.ds64.table.get(chunkId);
+        }
+        return rawSize;
+      }
+
+      sizeText(rawSize, size) {
+        if (rawSize === size) return `${size.toLocaleString()} bytes`;
+        return `${FormatUtils.toHex(rawSize, 8)} → ${size.toLocaleString()} bytes (64-bit size from ds64)`;
+      }
+
+      u64Text(big) {
+        return `${big.toLocaleString()} (0x${big.toString(16).toUpperCase().padStart(16, "0")})`;
+      }
+
+      isAllZero(start, length) {
+        const max = Math.min(this.view.byteLength, start + length);
+        for (let i = start; i < max; i++) {
+          if (this.view.getUint8(i) !== 0) return false;
+        }
+        return true;
+      }
+
+      // Registers fields one after another and stops when the payload is too short.
+      // spec: { rel, len, name, val: () => string }. Returns the first relative offset not consumed.
+      runSpecs(p, safeLen, cat, specs, fields) {
+        let consumed = 0;
+        for (const s of specs) {
+          if (s.rel + s.len > safeLen) {
+            if (s.rel < safeLen) {
+              fields.push(this.createField("TruncatedData", `${safeLen - s.rel} bytes (chunk ends before "${s.name}" is complete)`, p + s.rel, safeLen - s.rel, cat));
+              consumed = safeLen;
+            }
+            return consumed;
+          }
+          fields.push(this.createField(s.name, s.val(), p + s.rel, s.len, cat));
+          consumed = s.rel + s.len;
+        }
+        return consumed;
+      }
+
+      // Pushes a 1-byte pad field when a sub-chunk inside a LIST has an odd size
+      addSubPadding(node, cursor, subSize, limit) {
+        if (subSize % 2 !== 0 && cursor + 8 + subSize < limit) {
+          node.fields.push(this.createField("PaddingByte", "0x00 (RIFF Word Alignment)", cursor + 8 + subSize, 1, node.category));
+          node.length += 1;
+        }
+      }
+
+      /* ------------------------------------------------------------------
+         LIST chunk (INFO / adtl / other) — every sub-chunk is a child node
+         ------------------------------------------------------------------ */
       parseListChunk(offset, chunkSize, safeLen) {
         const cat = "list";
         const listType = safeLen >= 4 ? FormatUtils.readAscii(this.view, offset + 8, 4) : "????";
+        const typeDesc = LIST_TYPES[listType] || "Unknown List Type";
         const fields = [
           this.createField("ChunkID", `"LIST" (Metadata Container)`, offset, 4, cat),
           this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat),
-          this.createField("ListTypeID", `"${listType}"`, offset + 8, Math.min(4, safeLen), cat)
+          this.createField("ListTypeID", `"${listType}" (${typeDesc})`, offset + 8, Math.min(4, safeLen), cat)
         ];
+        const children = [];
 
-        // Parse nested sub-chunks inside LIST (e.g., INFO tags)
         let cursor = offset + 12;
         const end = offset + 8 + safeLen;
         while (cursor + 8 <= end) {
           const subId = FormatUtils.readAscii(this.view, cursor, 4);
           const subSize = this.view.getUint32(cursor + 4, true);
           const subSafeLen = Math.min(subSize, Math.max(0, end - (cursor + 8)));
-          const label = INFO_TAGS[subId] ? `${subId} (${INFO_TAGS[subId]})` : subId;
-          const textVal = FormatUtils.readNullTerminatedString(this.view, cursor + 8, subSafeLen);
 
-          fields.push(
-            this.createField(label, `"${textVal}"`, cursor, 8 + subSafeLen, cat)
-          );
+          let node;
+          if (listType === "INFO") {
+            node = this.parseInfoSubChunk(cursor, subId, subSize, subSafeLen);
+          } else if (listType === "adtl") {
+            node = this.parseAdtlSubChunk(cursor, subId, subSize, subSafeLen);
+          } else {
+            node = this.parseListSubGeneric(cursor, subId, subSize, subSafeLen);
+          }
+          this.addSubPadding(node, cursor, subSize, end);
+          children.push(node);
 
           const pad = subSize % 2 !== 0 ? 1 : 0;
           const next = cursor + 8 + subSize + pad;
@@ -1408,20 +1573,119 @@
           category: cat,
           start: offset,
           length: 8 + safeLen,
-          fields
+          fields,
+          children
         };
       }
 
+      // INAM / ICMT / ISFT / IART ... : text tags inside LIST/INFO
+      parseInfoSubChunk(cursor, subId, subSize, subSafeLen) {
+        const cat = "list";
+        const tagName = INFO_TAGS[subId];
+        const fields = [
+          this.createField("ChunkID", `"${subId}" (${tagName || "Unknown INFO Tag"})`, cursor, 4, cat),
+          this.createField("ChunkSize", `${subSize} bytes`, cursor + 4, 4, cat)
+        ];
+        if (subSafeLen > 0) {
+          const text = FormatUtils.readText(this.view, cursor + 8, subSafeLen);
+          fields.push(this.createField("Text", `"${text}"`, cursor + 8, subSafeLen, cat));
+        }
+        return {
+          id: `chunk_${cursor}`,
+          title: tagName ? `${subId} (${tagName})` : `${subId} (Unknown INFO Tag)`,
+          badge: `${subSize} B`,
+          category: cat,
+          start: cursor,
+          length: 8 + subSafeLen,
+          fields,
+          children: []
+        };
+      }
+
+      // labl / note / ltxt : labels attached to cue points (LIST/adtl)
+      parseAdtlSubChunk(cursor, subId, subSize, subSafeLen) {
+        const cat = "list";
+        const p = cursor + 8;
+        const names = { "labl": "Label", "note": "Note", "ltxt": "Labeled Text" };
+        const desc = names[subId];
+        if (!desc) return this.parseListSubGeneric(cursor, subId, subSize, subSafeLen);
+
+        const fields = [
+          this.createField("ChunkID", `"${subId}" (${desc})`, cursor, 4, cat),
+          this.createField("ChunkSize", `${subSize} bytes`, cursor + 4, 4, cat)
+        ];
+
+        if (subId === "ltxt") {
+          const specs = [
+            { rel: 0,  len: 4, name: "CuePointID",   val: () => `${this.view.getUint32(p, true)}` },
+            { rel: 4,  len: 4, name: "SampleLength", val: () => `${this.view.getUint32(p + 4, true).toLocaleString()} samples` },
+            { rel: 8,  len: 4, name: "PurposeID",    val: () => `"${FormatUtils.readAscii(this.view, p + 8, 4)}"` },
+            { rel: 12, len: 2, name: "Country",      val: () => `${this.view.getUint16(p + 12, true)}` },
+            { rel: 14, len: 2, name: "Language",     val: () => `${this.view.getUint16(p + 14, true)}` },
+            { rel: 16, len: 2, name: "Dialect",      val: () => `${this.view.getUint16(p + 16, true)}` },
+            { rel: 18, len: 2, name: "CodePage",     val: () => `${this.view.getUint16(p + 18, true)}` }
+          ];
+          const used = this.runSpecs(p, subSafeLen, cat, specs, fields);
+          if (used === 20 && subSafeLen > 20) {
+            fields.push(this.createField("Text", `"${FormatUtils.readText(this.view, p + 20, subSafeLen - 20)}"`, p + 20, subSafeLen - 20, cat));
+          }
+        } else {
+          const specs = [
+            { rel: 0, len: 4, name: "CuePointID", val: () => `${this.view.getUint32(p, true)}` }
+          ];
+          const used = this.runSpecs(p, subSafeLen, cat, specs, fields);
+          if (used === 4 && subSafeLen > 4) {
+            fields.push(this.createField("Text", `"${FormatUtils.readText(this.view, p + 4, subSafeLen - 4)}"`, p + 4, subSafeLen - 4, cat));
+          }
+        }
+
+        return {
+          id: `chunk_${cursor}`,
+          title: `${subId} (${desc})`,
+          badge: `${subSize} B`,
+          category: cat,
+          start: cursor,
+          length: 8 + subSafeLen,
+          fields,
+          children: []
+        };
+      }
+
+      parseListSubGeneric(cursor, subId, subSize, subSafeLen) {
+        const cat = "list";
+        const fields = [
+          this.createField("ChunkID", `"${subId}" (Unknown / Custom Sub-chunk)`, cursor, 4, cat),
+          this.createField("ChunkSize", `${subSize.toLocaleString()} bytes`, cursor + 4, 4, cat)
+        ];
+        if (subSafeLen > 0) {
+          fields.push(this.createField("Payload", `${subSafeLen.toLocaleString()} bytes`, cursor + 8, subSafeLen, cat));
+        }
+        return {
+          id: `chunk_${cursor}`,
+          title: `Sub-chunk ("${subId}")`,
+          badge: `${subSize} B`,
+          category: cat,
+          start: cursor,
+          length: 8 + subSafeLen,
+          fields,
+          children: []
+        };
+      }
+
+      /* ------------------------------------------------------------------
+         cue : cue points (each point is a 24-byte child node)
+         ------------------------------------------------------------------ */
       parseCueChunk(offset, chunkSize, safeLen) {
         const cat = "other";
         const fields = [
           this.createField("ChunkID", `"cue " (Cue Points)`, offset, 4, cat),
           this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat)
         ];
+        const children = [];
 
         if (safeLen >= 4) {
           const cueCount = this.view.getUint32(offset + 8, true);
-          fields.push(this.createField("dwCuePoints", `${cueCount} cue point(s)`, offset + 8, 4, cat));
+          fields.push(this.createField("dwCuePoints", `${cueCount.toLocaleString()} cue point(s)`, offset + 8, 4, cat));
 
           let cursor = offset + 12;
           const end = offset + 8 + safeLen;
@@ -1430,12 +1694,31 @@
             const cueId = this.view.getUint32(cursor, true);
             const pos = this.view.getUint32(cursor + 4, true);
             const fcc = FormatUtils.readAscii(this.view, cursor + 8, 4);
+            const chunkStart = this.view.getUint32(cursor + 12, true);
+            const blockStart = this.view.getUint32(cursor + 16, true);
             const sampleOffset = this.view.getUint32(cursor + 20, true);
-            fields.push(
-              this.createField(`CuePoint[${idx}]`, `ID=${cueId}, Pos=${pos}, Chunk="${fcc}", SampleOffset=${sampleOffset}`, cursor, 24, cat)
-            );
+            children.push({
+              id: `chunk_${cursor}`,
+              title: `CuePoint[${idx}]`,
+              badge: `ID=${cueId}`,
+              category: cat,
+              start: cursor,
+              length: 24,
+              fields: [
+                this.createField("dwIdentifier", `${cueId}`, cursor, 4, cat),
+                this.createField("dwPosition", `${pos.toLocaleString()} (play order / sample position)`, cursor + 4, 4, cat),
+                this.createField("fccChunk", `"${fcc}" (chunk containing the cue)`, cursor + 8, 4, cat),
+                this.createField("dwChunkStart", `${chunkStart.toLocaleString()} (byte offset in data list)`, cursor + 12, 4, cat),
+                this.createField("dwBlockStart", `${blockStart.toLocaleString()} (byte offset of block)`, cursor + 16, 4, cat),
+                this.createField("dwSampleOffset", `${sampleOffset.toLocaleString()} (sample frame offset)`, cursor + 20, 4, cat)
+              ],
+              children: []
+            });
             cursor += 24;
             idx++;
+          }
+          if (cursor < end) {
+            fields.push(this.createField("ExtraData", `${(end - cursor).toLocaleString()} bytes after the last cue point`, cursor, end - cursor, cat));
           }
         }
 
@@ -1446,32 +1729,104 @@
           category: cat,
           start: offset,
           length: 8 + safeLen,
-          fields
+          fields,
+          children
         };
       }
 
+      /* ------------------------------------------------------------------
+         smpl : sampler chunk (36-byte header + 24-byte loops + sampler data)
+         ------------------------------------------------------------------ */
       parseSmplChunk(offset, chunkSize, safeLen) {
         const cat = "other";
+        const p = offset + 8;
         const fields = [
           this.createField("ChunkID", `"smpl" (Sampler Chunk)`, offset, 4, cat),
           this.createField("ChunkSize", `${chunkSize} bytes`, offset + 4, 4, cat)
         ];
+        const children = [];
+        const v = this.view;
 
-        if (safeLen >= 36) {
-          const p = offset + 8;
-          const manufacturer = this.view.getUint32(p, true);
-          const product = this.view.getUint32(p + 4, true);
-          const samplePeriod = this.view.getUint32(p + 8, true);
-          const midiUnityNote = this.view.getUint32(p + 12, true);
-          const numSampleLoops = this.view.getUint32(p + 28, true);
+        let loopCount = 0;
+        let samplerDataSize = 0;
+        const smpteNames = { 0: "no SMPTE offset", 24: "24 fps", 25: "25 fps", 29: "29.97 fps (drop frame)", 30: "30 fps" };
+        const loopTypes = { 0: "Forward", 1: "Alternating (Ping-Pong)", 2: "Backward" };
 
-          fields.push(
-            this.createField("Manufacturer", FormatUtils.toHex(manufacturer, 8), p, 4, cat),
-            this.createField("Product", FormatUtils.toHex(product, 8), p + 4, 4, cat),
-            this.createField("SamplePeriod", `${samplePeriod} ns`, p + 8, 4, cat),
-            this.createField("MIDIUnityNote", `Note ${midiUnityNote}`, p + 12, 4, cat),
-            this.createField("cSampleLoops", `${numSampleLoops} loop(s)`, p + 28, 4, cat)
-          );
+        const specs = [
+          { rel: 0,  len: 4, name: "Manufacturer", val: () => `${FormatUtils.toHex(v.getUint32(p, true), 8)} (MMA manufacturer ID)` },
+          { rel: 4,  len: 4, name: "Product", val: () => `${FormatUtils.toHex(v.getUint32(p + 4, true), 8)}` },
+          { rel: 8,  len: 4, name: "SamplePeriod", val: () => {
+              const ns = v.getUint32(p + 8, true);
+              return ns > 0 ? `${ns.toLocaleString()} ns (≈ ${(1e9 / ns).toFixed(2)} Hz)` : `${ns} ns`;
+            } },
+          { rel: 12, len: 4, name: "MIDIUnityNote", val: () => {
+              const n = v.getUint32(p + 12, true);
+              return `${n} (${FormatUtils.midiNoteName(n)})`;
+            } },
+          { rel: 16, len: 4, name: "MIDIPitchFraction", val: () => {
+              const f = v.getUint32(p + 16, true);
+              return `${f.toLocaleString()} (≈ ${(f / 4294967296 * 100).toFixed(2)} cents)`;
+            } },
+          { rel: 20, len: 4, name: "SMPTEFormat", val: () => {
+              const f = v.getUint32(p + 20, true);
+              return `${f} (${smpteNames[f] || "unknown"})`;
+            } },
+          { rel: 24, len: 4, name: "SMPTEOffset", val: () => {
+              const o = v.getUint32(p + 24, true);
+              const pad2 = (n) => String(n).padStart(2, "0");
+              return `${pad2((o >>> 24) & 0xFF)}:${pad2((o >>> 16) & 0xFF)}:${pad2((o >>> 8) & 0xFF)}:${pad2(o & 0xFF)} (hh:mm:ss:ff, ${FormatUtils.toHex(o, 8)})`;
+            } },
+          { rel: 28, len: 4, name: "cSampleLoops", val: () => {
+              loopCount = v.getUint32(p + 28, true);
+              return `${loopCount.toLocaleString()} loop(s)`;
+            } },
+          { rel: 32, len: 4, name: "cbSamplerData", val: () => {
+              samplerDataSize = v.getUint32(p + 32, true);
+              return `${samplerDataSize.toLocaleString()} bytes of sampler-specific data`;
+            } }
+        ];
+        const used = this.runSpecs(p, safeLen, cat, specs, fields);
+
+        if (used === 36) {
+          let cursor = p + 36;
+          const end = offset + 8 + safeLen;
+          let idx = 0;
+          while (cursor + 24 <= end && idx < loopCount) {
+            const loopId = v.getUint32(cursor, true);
+            const type = v.getUint32(cursor + 4, true);
+            const start = v.getUint32(cursor + 8, true);
+            const stop = v.getUint32(cursor + 12, true);
+            const frac = v.getUint32(cursor + 16, true);
+            const count = v.getUint32(cursor + 20, true);
+            children.push({
+              id: `chunk_${cursor}`,
+              title: `SampleLoop[${idx}]`,
+              badge: loopTypes[type] || `Type ${type}`,
+              category: cat,
+              start: cursor,
+              length: 24,
+              fields: [
+                this.createField("dwIdentifier", `${loopId} (cue point ID)`, cursor, 4, cat),
+                this.createField("dwType", `${type} (${loopTypes[type] || "manufacturer specific"})`, cursor + 4, 4, cat),
+                this.createField("dwStart", `${start.toLocaleString()} (sample frame)`, cursor + 8, 4, cat),
+                this.createField("dwEnd", `${stop.toLocaleString()} (sample frame, inclusive)`, cursor + 12, 4, cat),
+                this.createField("dwFraction", `${frac.toLocaleString()} (≈ ${(frac / 4294967296).toFixed(4)} of a sample)`, cursor + 16, 4, cat),
+                this.createField("dwPlayCount", count === 0 ? "0 (infinite loop)" : `${count.toLocaleString()} time(s)`, cursor + 20, 4, cat)
+              ],
+              children: []
+            });
+            cursor += 24;
+            idx++;
+          }
+
+          const remaining = end - cursor;
+          if (remaining > 0) {
+            const shown = Math.min(remaining, samplerDataSize || remaining);
+            fields.push(this.createField("SamplerData", `${shown.toLocaleString()} bytes`, cursor, shown, cat));
+            if (remaining > shown) {
+              fields.push(this.createField("ExtraData", `${(remaining - shown).toLocaleString()} bytes`, cursor + shown, remaining - shown, cat));
+            }
+          }
         }
 
         return {
@@ -1481,7 +1836,186 @@
           category: cat,
           start: offset,
           length: 8 + safeLen,
-          fields
+          fields,
+          children
+        };
+      }
+
+      /* ------------------------------------------------------------------
+         bext : Broadcast Wave Format extension (EBU Tech 3285), 602-byte fixed part
+         ------------------------------------------------------------------ */
+      parseBextChunk(offset, chunkSize, safeLen) {
+        const cat = "other";
+        const p = offset + 8;
+        const v = this.view;
+        const fields = [
+          this.createField("ChunkID", `"bext" (Broadcast Wave Extension)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize.toLocaleString()} bytes`, offset + 4, 4, cat)
+        ];
+        const T = (rel, len, multi) => `"${FormatUtils.readText(v, p + rel, len, multi)}"`;
+
+        let version = 0;
+        const head = [
+          { rel: 0,   len: 256, name: "Description",          val: () => T(0, 256) },
+          { rel: 256, len: 32,  name: "Originator",           val: () => T(256, 32) },
+          { rel: 288, len: 32,  name: "OriginatorReference",  val: () => T(288, 32) },
+          { rel: 320, len: 10,  name: "OriginationDate",      val: () => `${T(320, 10)} (yyyy-mm-dd)` },
+          { rel: 330, len: 8,   name: "OriginationTime",      val: () => `${T(330, 8)} (hh:mm:ss)` },
+          { rel: 338, len: 4,   name: "TimeReferenceLow",     val: () => {
+              const lo = v.getUint32(p + 338, true);
+              let text = `${lo.toLocaleString()}`;
+              if (safeLen >= 346) {
+                const hi = v.getUint32(p + 342, true);
+                const total = (BigInt(hi) << 32n) | BigInt(lo);
+                text += ` — 64-bit first-sample count since midnight: ${total.toLocaleString()}`;
+                if (this.sampleRateNum > 0) {
+                  text += ` (≈ ${FormatUtils.formatClock(Number(total) / this.sampleRateNum)} @ ${this.sampleRateNum.toLocaleString()} Hz)`;
+                }
+              }
+              return text;
+            } },
+          { rel: 342, len: 4,   name: "TimeReferenceHigh",    val: () => `${v.getUint32(p + 342, true).toLocaleString()}` },
+          { rel: 346, len: 2,   name: "Version",              val: () => {
+              version = v.getUint16(p + 346, true);
+              return `${version} (BWF version)`;
+            } }
+        ];
+        let used = this.runSpecs(p, safeLen, cat, head, fields);
+
+        if (used === 348) {
+          const tail = [];
+          const loud = (rel, name, unit) => ({
+            rel, len: 2, name,
+            val: () => {
+              const n = v.getInt16(p + rel, true);
+              return n === 0x7FFF ? `${n} (not set)` : `${n} (${(n / 100).toFixed(2)} ${unit})`;
+            }
+          });
+          const reserved = (rel, len, label) => ({
+            rel, len, name: "Reserved",
+            val: () => `${len} bytes ${label}${this.isAllZero(p + rel, len) ? " (all zero)" : " (non-zero data)"}`
+          });
+
+          if (version >= 1) {
+            tail.push({
+              rel: 348, len: 64, name: "UMID",
+              val: () => this.isAllZero(p + 348, 64)
+                ? "(all zero — not set)"
+                : FormatUtils.bytesToHex(v, p + 348, 64)
+            });
+          }
+          if (version >= 2) {
+            tail.push(
+              loud(412, "LoudnessValue", "LUFS"),
+              loud(414, "LoudnessRange", "LU"),
+              loud(416, "MaxTruePeakLevel", "dBTP"),
+              loud(418, "MaxMomentaryLoudness", "LUFS"),
+              loud(420, "MaxShortTermLoudness", "LUFS"),
+              reserved(422, 180, "(reserved)")
+            );
+          } else if (version === 1) {
+            tail.push(reserved(412, 190, "(reserved)"));
+          } else {
+            tail.push(reserved(348, 254, "(reserved, UMID not defined in version 0)"));
+          }
+          used = this.runSpecs(p, safeLen, cat, tail, fields);
+
+          if (used === 602 && safeLen > 602) {
+            fields.push(this.createField("CodingHistory", T(602, safeLen - 602, true), p + 602, safeLen - 602, cat));
+          }
+        }
+
+        return {
+          id: `chunk_${offset}`,
+          title: `Broadcast Extension Chunk ("bext")`,
+          badge: `${chunkSize.toLocaleString()} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields,
+          children: []
+        };
+      }
+
+      /* ------------------------------------------------------------------
+         ds64 : RF64 / BW64 64-bit sizes (28-byte header + 12-byte table entries)
+         ------------------------------------------------------------------ */
+      parseDs64Chunk(offset, chunkSize, safeLen) {
+        const cat = "other";
+        const p = offset + 8;
+        const v = this.view;
+        const fields = [
+          this.createField("ChunkID", `"ds64" (RF64 64-bit Sizes)`, offset, 4, cat),
+          this.createField("ChunkSize", `${chunkSize.toLocaleString()} bytes`, offset + 4, 4, cat)
+        ];
+        const children = [];
+        const info = { riffSize: null, dataSize: null, sampleCount: null, table: new Map() };
+
+        let tableLength = 0;
+        const specs = [
+          { rel: 0,  len: 8, name: "RIFFSize64",   val: () => {
+              const n = v.getBigUint64(p, true);
+              info.riffSize = Number(n);
+              return `${this.u64Text(n)} bytes`;
+            } },
+          { rel: 8,  len: 8, name: "DataSize64",   val: () => {
+              const n = v.getBigUint64(p + 8, true);
+              info.dataSize = Number(n);
+              return `${this.u64Text(n)} bytes`;
+            } },
+          { rel: 16, len: 8, name: "SampleCount64", val: () => {
+              const n = v.getBigUint64(p + 16, true);
+              info.sampleCount = Number(n);
+              return `${this.u64Text(n)} samples (as in the fact chunk)`;
+            } },
+          { rel: 24, len: 4, name: "TableLength", val: () => {
+              tableLength = v.getUint32(p + 24, true);
+              return `${tableLength.toLocaleString()} table entr${tableLength === 1 ? "y" : "ies"}`;
+            } }
+        ];
+        const used = this.runSpecs(p, safeLen, cat, specs, fields);
+
+        if (used === 28) {
+          let cursor = p + 28;
+          const end = offset + 8 + safeLen;
+          let idx = 0;
+          while (cursor + 12 <= end && idx < tableLength) {
+            const id = FormatUtils.readAscii(v, cursor, 4);
+            const size = v.getBigUint64(cursor + 4, true);
+            info.table.set(id, Number(size));
+            children.push({
+              id: `chunk_${cursor}`,
+              title: `TableEntry[${idx}]`,
+              badge: `"${id}"`,
+              category: cat,
+              start: cursor,
+              length: 12,
+              fields: [
+                this.createField("ChunkID", `"${id}"`, cursor, 4, cat),
+                this.createField("ChunkSize64", `${this.u64Text(size)} bytes`, cursor + 4, 8, cat)
+              ],
+              children: []
+            });
+            cursor += 12;
+            idx++;
+          }
+          if (cursor < end) {
+            fields.push(this.createField("ExtraData", `${(end - cursor).toLocaleString()} bytes after the table`, cursor, end - cursor, cat));
+          }
+        }
+
+        // Make the 64-bit sizes available to every chunk that follows
+        this.ds64 = info;
+
+        return {
+          id: `chunk_${offset}`,
+          title: `RF64 Sizes Chunk ("ds64")`,
+          badge: `${chunkSize.toLocaleString()} B`,
+          category: cat,
+          start: offset,
+          length: 8 + safeLen,
+          fields,
+          children
         };
       }
 
@@ -1494,7 +2028,7 @@
 
         if (safeLen > 0) {
           fields.push(
-            this.createField("RawPayload", `${safeLen.toLocaleString()} bytes`, offset + 8, safeLen, cat)
+            this.createField("Payload", `${safeLen.toLocaleString()} bytes`, offset + 8, safeLen, cat)
           );
         }
 
@@ -1686,7 +2220,7 @@
         });
 
         this.dom.collapseAllBtn.addEventListener("click", () => {
-          document.querySelectorAll(".tree-node").forEach((node) => node.classList.add("collapsed"));
+          document.querySelectorAll(".tree-node:not(.root)").forEach((node) => node.classList.add("collapsed"));
         });
 
         // Hex View Window Size Selector
@@ -1772,7 +2306,7 @@
         const toast = document.createElement("div");
         toast.className = `toast ${type}`;
         toast.innerHTML = `
-          <span>${message}</span>
+          <span>${FormatUtils.escapeHtml(message)}</span>
           <button style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-weight:bold;" onclick="this.parentElement.remove()">✕</button>
         `;
         this.dom.toastContainer.appendChild(toast);
@@ -1883,72 +2417,86 @@
       renderTree(chunks) {
         const container = this.dom.treeContainer;
         container.innerHTML = "";
+        // chunks[0] is the RIFF root; all other chunks are nested inside it
+        chunks.forEach((chunk) => container.appendChild(this.buildTreeNode(chunk, true)));
+      },
 
-        chunks.forEach((chunk) => {
-          const nodeEl = document.createElement("div");
-          nodeEl.className = "tree-node";
-          nodeEl.dataset.chunkId = chunk.id;
+      buildTreeNode(chunk, isRoot = false) {
+        const esc = FormatUtils.escapeHtml;
+        const nodeEl = document.createElement("div");
+        nodeEl.className = "tree-node" + (isRoot ? " root" : "");
+        nodeEl.dataset.chunkId = chunk.id;
 
-          const headerEl = document.createElement("div");
-          headerEl.className = `tree-node-header type-${chunk.category}`;
-          headerEl.dataset.start = chunk.start;
-          headerEl.dataset.end = chunk.start + chunk.length - 1;
+        const headerEl = document.createElement("div");
+        headerEl.className = `tree-node-header type-${chunk.category}`;
+        headerEl.dataset.start = chunk.start;
+        headerEl.dataset.end = chunk.start + chunk.length - 1;
 
-          headerEl.innerHTML = `
-            <div class="tree-node-title">
-              <span class="chevron">▼</span>
-              <span>${chunk.title}</span>
-              <span class="chunk-badge">${chunk.badge}</span>
+        headerEl.innerHTML = `
+          <div class="tree-node-title">
+            <span class="chevron">▼</span>
+            <span>${esc(chunk.title)}</span>
+            <span class="chunk-badge">${esc(chunk.badge)}</span>
+          </div>
+          <span class="field-offset">${FormatUtils.formatRange(chunk.start, chunk.length)}</span>
+        `;
+
+        // Clicking chunk header toggles collapse & highlights entire chunk range in Hex view
+        headerEl.addEventListener("click", () => {
+          nodeEl.classList.toggle("collapsed");
+          this.selectRange(chunk.start, chunk.start + chunk.length - 1, chunk.title, headerEl);
+        });
+
+        const childrenEl = document.createElement("div");
+        childrenEl.className = "tree-children";
+
+        // Fields and nested chunks are listed together in file-offset order
+        const entries = [];
+        chunk.fields.forEach((field) => entries.push({ start: field.start, field }));
+        (chunk.children || []).forEach((child) => entries.push({ start: child.start, child }));
+        entries.sort((x, y) => x.start - y.start);
+
+        entries.forEach((entry) => {
+          if (entry.child) {
+            childrenEl.appendChild(this.buildTreeNode(entry.child, false));
+            return;
+          }
+          const field = entry.field;
+          const rowEl = document.createElement("div");
+          rowEl.className = "field-row";
+          rowEl.id = `tree_${field.id}`;
+          rowEl.dataset.fieldId = field.id;
+          rowEl.dataset.start = field.start;
+          rowEl.dataset.end = field.end;
+
+          rowEl.innerHTML = `
+            <div class="field-name" title="${esc(field.name)}">${esc(field.name)}</div>
+            <div class="field-value-wrap">
+              <span class="field-value" title="${esc(field.value)}">${esc(field.value)}</span>
+              <button class="copy-btn" type="button" title="Copy value">Copy</button>
             </div>
-            <span class="field-offset">${FormatUtils.formatRange(chunk.start, chunk.length)}</span>
+            <div class="field-offset">${FormatUtils.formatRange(field.start, field.length)}</div>
           `;
 
-          // Clicking chunk header toggles collapse & highlights entire chunk range in Hex view
-          headerEl.addEventListener("click", (e) => {
-            nodeEl.classList.toggle("collapsed");
-            this.selectRange(chunk.start, chunk.start + chunk.length - 1, chunk.title, headerEl);
+          // Copy button handler
+          const copyBtn = rowEl.querySelector(".copy-btn");
+          copyBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.copyTextToClipboard(field.value);
+            this.showToast(`Copied "${field.name}": ${field.value}`, "info");
           });
 
-          const childrenEl = document.createElement("div");
-          childrenEl.className = "tree-children";
-
-          chunk.fields.forEach((field) => {
-            const rowEl = document.createElement("div");
-            rowEl.className = "field-row";
-            rowEl.id = `tree_${field.id}`;
-            rowEl.dataset.fieldId = field.id;
-            rowEl.dataset.start = field.start;
-            rowEl.dataset.end = field.end;
-
-            rowEl.innerHTML = `
-              <div class="field-name" title="${field.name}">${field.name}</div>
-              <div class="field-value-wrap">
-                <span class="field-value" title="${field.value}">${field.value}</span>
-                <button class="copy-btn" type="button" title="Copy value">Copy</button>
-              </div>
-              <div class="field-offset">${FormatUtils.formatRange(field.start, field.length)}</div>
-            `;
-
-            // Copy button handler
-            const copyBtn = rowEl.querySelector(".copy-btn");
-            copyBtn.addEventListener("click", (e) => {
-              e.stopPropagation();
-              this.copyTextToClipboard(field.value);
-              this.showToast(`Copied "${field.name}": ${field.value}`, "info");
-            });
-
-            // Field selection handler -> highlights corresponding Hex bytes
-            rowEl.addEventListener("click", () => {
-              this.selectRange(field.start, field.end, `${chunk.title} → ${field.name}`, rowEl);
-            });
-
-            childrenEl.appendChild(rowEl);
+          // Field selection handler -> highlights corresponding Hex bytes
+          rowEl.addEventListener("click", () => {
+            this.selectRange(field.start, field.end, `${chunk.title} → ${field.name}`, rowEl);
           });
 
-          nodeEl.appendChild(headerEl);
-          nodeEl.appendChild(childrenEl);
-          container.appendChild(nodeEl);
+          childrenEl.appendChild(rowEl);
         });
+
+        nodeEl.appendChild(headerEl);
+        nodeEl.appendChild(childrenEl);
+        return nodeEl;
       },
 
       renderHexView() {
@@ -2117,9 +2665,10 @@
         // Expand parent tree node if collapsed
         const rowEl = document.getElementById(`tree_${field.id}`);
         if (rowEl) {
-          const parentNode = rowEl.closest(".tree-node");
-          if (parentNode && parentNode.classList.contains("collapsed")) {
+          let parentNode = rowEl.closest(".tree-node");
+          while (parentNode) {
             parentNode.classList.remove("collapsed");
+            parentNode = parentNode.parentElement ? parentNode.parentElement.closest(".tree-node") : null;
           }
 
           document.querySelectorAll(".field-row.selected, .tree-node-header.selected").forEach((el) => {
