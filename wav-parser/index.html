@@ -763,34 +763,82 @@
     .hex-bytes-col {
       display: flex;
       align-items: center;
-      gap: 4px;
-      margin-right: 16px;
+      margin-left: -2px;  /* byte cells are 24px wide: 2px of each side is the old 4px gap */
+      margin-right: 14px;
       flex-shrink: 0;
     }
 
     .hex-byte-spacer {
-      width: 8px;
+      width: 12px;
       display: inline-block;
     }
 
     .hex-header-col {
       display: inline-block;
-      width: 20px;
+      width: 24px;
       text-align: center;
     }
 
     .hex-byte {
       display: inline-block;
-      width: 20px;
+      width: 24px;
       text-align: center;
-      border-radius: 3px;
       cursor: pointer;
       transition: transform 0.08s ease;
+      position: relative;
+      isolation: isolate;
+      background-color: transparent !important; /* the colour is drawn by ::before so it can join neighbours */
     }
 
-    .hex-byte:hover {
+    .hex-byte::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 2px;
+      right: 2px;
+      z-index: -1;
+      border-radius: 3px;
+      background-color: var(--hl-bg, transparent);
+    }
+
+    /* Bytes of the same field run together within a row (also across the middle gap) */
+    .hex-byte.join-prev::before { left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+    .hex-byte.join-next::before { right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .hex-byte.join-next.join-gap::before { right: -12px; }
+
+    /* Where a field wraps to the next row, the wrapping edges stay square */
+    .hex-byte.wrap-prev::before { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+    .hex-byte.wrap-next::before { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+
+    /* Raise the hovered cell above its siblings so neighbours' ::before backgrounds
+       (e.g. the orange selection) can't cover the right/left edge of the white frame */
+    .hex-byte:hover,
+    .ascii-char:hover {
+      z-index: 2;
+    }
+
+    .ascii-char:hover::before {
       outline: 1px solid #ffffff;
     }
+
+    /* Hex white frame is drawn by ::after (not ::before) so it follows the byte's own box
+       and is not stretched by the join-gap extension on the 8th byte of each row */
+    .hex-byte:hover::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 2px;
+      right: 2px;
+      border-radius: 3px;
+      outline: 1px solid #ffffff;
+      pointer-events: none;
+    }
+    .hex-byte.join-prev:hover::after { left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+    .hex-byte.join-next:hover::after { right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .hex-byte.wrap-prev:hover::after { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+    .hex-byte.wrap-next:hover::after { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 
     .hex-ascii-col {
       display: flex;
@@ -805,24 +853,47 @@
       display: inline-block;
       width: 9.5px;
       text-align: center;
-      border-radius: 2px;
       cursor: pointer;
+      position: relative;
+      isolation: isolate;
+      background-color: transparent !important; /* drawn by ::before, like the hex bytes */
     }
 
+    .ascii-char::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      border-radius: 2px;
+      background-color: var(--hl-bg, transparent);
+    }
+
+    .ascii-char.join-prev::before { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+    .ascii-char.join-next::before { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .ascii-char.wrap-prev::before { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+    .ascii-char.wrap-next::before { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+
     /* Semantic Byte & ASCII Highlight Classes */
-    .hl-riff { background-color: var(--chunk-riff-bg); color: var(--hl-riff-text); }
-    .hl-fmt  { background-color: var(--chunk-fmt-bg);  color: var(--hl-fmt-text); }
-    .hl-data { background-color: var(--chunk-data-bg); color: var(--hl-data-text); }
-    .hl-fact { background-color: var(--chunk-fact-bg); color: var(--hl-fact-text); }
-    .hl-list { background-color: var(--chunk-list-bg); color: var(--hl-list-text); }
-    .hl-other { background-color: var(--chunk-other-bg); color: var(--hl-other-text); }
+    .hl-riff { background-color: var(--chunk-riff-bg); --hl-bg: var(--chunk-riff-bg); color: var(--hl-riff-text); }
+    .hl-fmt  { background-color: var(--chunk-fmt-bg); --hl-bg: var(--chunk-fmt-bg);  color: var(--hl-fmt-text); }
+    .hl-data { background-color: var(--chunk-data-bg); --hl-bg: var(--chunk-data-bg); color: var(--hl-data-text); }
+    .hl-fact { background-color: var(--chunk-fact-bg); --hl-bg: var(--chunk-fact-bg); color: var(--hl-fact-text); }
+    .hl-list { background-color: var(--chunk-list-bg); --hl-bg: var(--chunk-list-bg); color: var(--hl-list-text); }
+    .hl-other { background-color: var(--chunk-other-bg); --hl-bg: var(--chunk-other-bg); color: var(--hl-other-text); }
 
     /* Active Selected Range Override */
     .hl-selected {
+      --hl-bg: var(--selected-bg);
       background-color: var(--selected-bg) !important;
       color: var(--selected-text) !important;
       font-weight: 700;
       animation: pulseHighlight 0.45s ease;
+    }
+
+    /* The selected colour is drawn by ::before (rounded, joined), never by the byte's own box */
+    .hex-byte.hl-selected,
+    .ascii-char.hl-selected {
+      background-color: transparent !important;
     }
 
     @keyframes pulseHighlight {
@@ -2267,7 +2338,8 @@
         const px = (v) => parseFloat(v) || 0;
         let w = 0;
         Array.from(row.children).forEach((c) => {
-          w += c.getBoundingClientRect().width + px(getComputedStyle(c).marginRight);
+          const cs = getComputedStyle(c);
+          w += c.getBoundingClientRect().width + px(cs.marginLeft) + px(cs.marginRight);
         });
         const rs = getComputedStyle(row);
         w += px(rs.paddingLeft) + px(rs.paddingRight);
@@ -2653,6 +2725,12 @@
           const asciiCol = document.createElement("div");
           asciiCol.className = "hex-ascii-col";
 
+          // fields of the 16 bytes in this row (used to join bytes of the same field)
+          const rowFields = [];
+          for (let i = 0; i < 16; i++) {
+            rowFields.push(rowOffset + i < fileEnd ? this.getFieldAtOffset(rowOffset + i) : null);
+          }
+
           for (let i = 0; i < 16; i++) {
             if (i === 8) {
               const spacer = document.createElement("span");
@@ -2669,18 +2747,29 @@
 
             if (byteIdx < fileEnd) {
               const val = bytes[byteIdx];
-              const fieldInfo = this.getFieldAtOffset(byteIdx);
+              const fieldInfo = rowFields[i];
               const hlClass = fieldInfo ? `hl-${fieldInfo.category}` : "";
 
               if (hlClass) {
                 byteSpan.classList.add(hlClass);
                 asciiSpan.classList.add(hlClass);
               }
+              if (fieldInfo) {
+                const joins = [];
+                if (i < 15 && rowFields[i + 1] === fieldInfo) joins.push("join-next");
+                if (i > 0 && rowFields[i - 1] === fieldInfo) joins.push("join-prev");
+                // the field continues on the next / from the previous row: keep that edge square
+                if (i === 15 && byteIdx + 1 < fileEnd && this.getFieldAtOffset(byteIdx + 1) === fieldInfo) joins.push("wrap-next");
+                if (i === 0 && byteIdx - 1 >= 0 && this.getFieldAtOffset(byteIdx - 1) === fieldInfo) joins.push("wrap-prev");
+                byteSpan.classList.add(...joins);
+                asciiSpan.classList.add(...joins);
+                if (i === 7 && joins.includes("join-next")) byteSpan.classList.add("join-gap");
+              }
 
               byteSpan.textContent = FormatUtils.toRawHex(val, 2);
               byteSpan.dataset.offset = byteIdx;
 
-              asciiSpan.textContent = (val >= 32 && val <= 126) ? String.fromCharCode(val) : ".";
+              asciiSpan.textContent = val === 32 ? "\u00A0" : (val > 32 && val <= 126) ? String.fromCharCode(val) : ".";
               asciiSpan.dataset.offset = byteIdx;
 
               const onByteClick = () => this.handleHexByteClick(byteIdx);
