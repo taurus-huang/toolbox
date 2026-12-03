@@ -421,6 +421,7 @@
     .panel-body {
       flex: 1;
       overflow-y: auto;
+      overflow-x: auto;
       padding: 12px;
       scroll-behavior: smooth;
     }
@@ -707,7 +708,14 @@
       font-family: var(--font-mono);
       font-size: 12.5px;
       line-height: 1.65;
-      overflow-x: auto;
+      /* natural content width: the panel body (not this box) shows the horizontal scroll bar */
+      width: max-content;
+      min-width: 100%;
+    }
+
+    /* Left tree keeps a minimum readable width; narrower panels scroll horizontally */
+    #treeContainer {
+      min-width: 520px;
     }
 
     .hex-header-row {
@@ -2132,7 +2140,8 @@
         byteMap: null, // Maps each byte index (for header/parsed fields) to field metadata
         selectedRange: null, // { start, end, label }
         windowStart: 0,
-        windowSize: 4096
+        windowSize: 4096,
+        userResized: false // true once the split bar was dragged by hand
       },
 
       init() {
@@ -2243,12 +2252,52 @@
         this.bindResizerEvents();
       },
 
+      /**
+       * Width the hex view needs to show all 16 columns + ASCII without a horizontal scroll bar
+       */
+      measureHexNeededWidth() {
+        const row = this.dom.hexContainer.querySelector(".hex-row") || this.dom.hexContainer.querySelector(".hex-header-row");
+        if (!row) return 0;
+        const px = (v) => parseFloat(v) || 0;
+        let w = 0;
+        Array.from(row.children).forEach((c) => {
+          w += c.getBoundingClientRect().width + px(getComputedStyle(c).marginRight);
+        });
+        const rs = getComputedStyle(row);
+        w += px(rs.paddingLeft) + px(rs.paddingRight);
+        const body = this.dom.hexPanelBody;
+        const bs = getComputedStyle(body);
+        w += px(bs.paddingLeft) + px(bs.paddingRight);
+        w += body.offsetWidth - body.clientWidth; // vertical scroll bar
+        return Math.ceil(w) + 2;
+      },
+
+      /**
+       * Keeps the split bar in the middle; moves it left only as far as needed so the
+       * hex view does not need a horizontal scroll bar (never below the left panel minimum).
+       */
+      autoLayout() {
+        if (window.innerWidth <= 960 || this.state.userResized || !this.state.uint8View) return;
+        const total = this.dom.workspace.clientWidth;
+        const bar = this.dom.paneResizer.offsetWidth;
+        const need = this.measureHexNeededWidth();
+        const minLeft = 240;
+        const minRight = 280;
+        let left = (total - bar) / 2;
+        if (total - bar - left < need) left = total - bar - need;
+        left = Math.max(minLeft, Math.min(left, total - bar - minRight));
+        this.dom.leftPanel.style.width = `${Math.round(left)}px`;
+      },
+
       bindResizerEvents() {
+        window.addEventListener("resize", () => this.autoLayout());
+
         let isResizing = false;
 
         this.dom.paneResizer.addEventListener("mousedown", (e) => {
           if (window.innerWidth <= 960) return;
           isResizing = true;
+          this.state.userResized = true;
           this.dom.paneResizer.classList.add("dragging");
           document.body.style.cursor = "col-resize";
           document.body.style.userSelect = "none";
@@ -2369,6 +2418,7 @@
 
         this.dom.emptyState.style.display = "none";
         document.body.classList.remove("no-file");
+        this.autoLayout();
         this.dom.treeContainer.style.display = "block";
         this.dom.hexToolbar.style.display = "flex";
         this.dom.expandAllBtn.disabled = false;
