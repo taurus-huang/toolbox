@@ -23,11 +23,11 @@
 <title>Diff Tool</title>
 <meta name="tool-name" content="Diff Tool">
 <meta name="tool-version" content="">
-<meta name="tool-desc" content="Supports drag-and-drop file uploading.">
-<meta name="tool-desc" content="Supports 2-way / 3-way text comparison.">
+<meta name="tool-desc" content="Supports text / directory comparison (runs locally in the browser).">
+<meta name="tool-desc" content="Supports 2-way / 3-way comparison.">
+<meta name="tool-desc" content="Supports text comparison mode to generate patch files.">
 <meta name="tool-desc" content="Identifies discrepancies at block and inline levels.">
 <meta name="tool-desc" content="Provides intuitive action buttons allowing merge discrepancies.">
-<meta name="tool-desc" content="Supports directory comparison (read-only, runs locally in the browser).">
 <style>
   :root{
     --bg:#f0f1f4;
@@ -146,6 +146,12 @@
   .tbtn:disabled{opacity:.4;cursor:default;pointer-events:none;}
   .tbtn svg{width:18px;height:18px;flex-shrink:0;display:block;}
   .actbtn svg{width:18px;height:18px;display:block;}
+
+  /* Create-patch dropdown menu (opened from the toolbar's patch button) */
+  .patch-menu{position:fixed;z-index:9000;min-width:170px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.35);padding:4px;display:flex;flex-direction:column;gap:1px;}
+  .patch-menu .pm-head{padding:4px 10px 5px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--border);margin-bottom:3px;white-space:nowrap;}
+  .patch-menu button{background:none;border:0;color:inherit;text-align:left;padding:6px 10px;border-radius:4px;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap;}
+  .patch-menu button:hover,.patch-menu button:focus-visible{background:var(--btn-hover);outline:none;}
 
   /* Tab strip (one tab per comparison), between the toolbar and the path bar */
   .tabbar{
@@ -834,6 +840,9 @@
   </div>
   <div class="group text-only">
     <button class="tbtn" id="btn-recompute" title="Re-compare"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.9-3.5M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3.5M20 20v-4h-4"/></svg></button>
+  </div>
+  <div class="group text-only">
+    <button class="tbtn" id="btn-patch" disabled title="Create patch file (Unified Diff)" aria-label="Create patch file (Unified Diff)" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><polyline points="14 3 14 8 19 8"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="12" y1="9" x2="12" y2="15"/><line x1="9" y1="18" x2="15" y2="18"/></svg></button>
   </div>
   <div class="group" style="margin-left:auto;border-right:none;">
     <button class="tbtn" id="btn-theme" title="Toggle light / dark mode">
@@ -3473,6 +3482,12 @@ function updateFileUI(){
     }
     if(saveAsBtn) saveAsBtn.disabled = !c.userLoaded;
   });
+  // Create patch needs at least one loaded file among the columns of the current mode
+  const patchBtn = document.getElementById('btn-patch');
+  if(patchBtn){
+    const pcols = state.mode === '3way' ? ['left','mid','right'] : ['left','right'];
+    patchBtn.disabled = !pcols.some(col => state.cols[col].userLoaded);
+  }
   notifyTabLabels(); // file load / content change / 2-way/3-way switch all pass through here
 }
 
@@ -4363,6 +4378,278 @@ document.getElementById('btn-recompute').addEventListener('click', async () => {
   } else {
     setStatus('All files reloaded and diff recomputed');
   }
+});
+
+/* ======================================================================
+   Create patch file (Unified Diff Format, .patch)
+   2-way: Left -> Right / Left <- Right.
+   3-way: Left <- Middle / Left -> Middle / Middle -> Right / Middle <- Right.
+   "A -> B" = a patch that turns A into B (--- A, +++ B); "A <- B" = the reverse.
+   ====================================================================== */
+const PATCH_CONTEXT = 3;
+const PATCH_NO_EOL = '\\ No newline at end of file';
+
+function patchOptions(){
+  if(state.mode === '3way'){
+    return [
+      { from:'mid',   to:'left',  label:'Left \u2190 Middle' },
+      { from:'left',  to:'mid',   label:'Left \u2192 Middle' },
+      { from:'mid',   to:'right', label:'Middle \u2192 Right' },
+      { from:'right', to:'mid',   label:'Middle \u2190 Right' },
+    ];
+  }
+  return [
+    { from:'left',  to:'right', label:'Left \u2192 Right' },
+    { from:'right', to:'left',  label:'Left \u2190 Right' },
+  ];
+}
+
+// text -> {lines, noEol}; noEol = the last line has no terminating newline
+function patchSplit(text){
+  const t = normEol(text);
+  if(t === '') return { lines: [], noEol: false };
+  const noEol = !t.endsWith('\n');
+  const lines = t.split('\n');
+  if(!noEol) lines.pop();
+  return { lines, noEol };
+}
+
+// Returns the patch text, or null when the two texts are identical.
+function buildUnifiedPatch(fromText, toText, fromName, toName, eol){
+  const A = patchSplit(fromText), B = patchSplit(toText);
+  // A last line with and without a trailing newline counts as different (like diff / git do)
+  const ka = A.lines.slice(), kb = B.lines.slice();
+  if(A.noEol) ka[ka.length-1] += '\u0000NOEOL';
+  if(B.noEol) kb[kb.length-1] += '\u0000NOEOL';
+  const ops = diffLines(ka, kb);
+
+  // Flatten into ' ' / '-' / '+' entries; inside a change block all '-' come before all '+'
+  const ent = [];
+  for(let i=0; i<ops.length;){
+    const o = ops[i];
+    if(o.eq){ ent.push({ t:' ', a:o.a, b:o.b }); i++; continue; }
+    const dels = [], adds = [];
+    while(i < ops.length && !ops[i].eq){
+      if(ops[i].a !== null) dels.push(ops[i].a);
+      if(ops[i].b !== null) adds.push(ops[i].b);
+      i++;
+    }
+    for(const a of dels) ent.push({ t:'-', a });
+    for(const b of adds) ent.push({ t:'+', b });
+  }
+
+  // Keep every change plus PATCH_CONTEXT unchanged lines on each side of it
+  const n = ent.length, keep = new Uint8Array(n);
+  let last = -Infinity;
+  for(let i=0; i<n; i++){
+    if(ent[i].t !== ' ') last = i;
+    if(i - last <= PATCH_CONTEXT) keep[i] = 1;
+  }
+  last = Infinity;
+  for(let i=n-1; i>=0; i--){
+    if(ent[i].t !== ' ') last = i;
+    if(last - i <= PATCH_CONTEXT) keep[i] = 1;
+  }
+
+  const rng = (start, count) => count === 1 ? String(start) : start + ',' + count;
+  const out = [];
+  let i = 0, aBefore = 0, bBefore = 0;
+  while(i < n){
+    if(!keep[i]){
+      if(ent[i].t !== '+') aBefore++;
+      if(ent[i].t !== '-') bBefore++;
+      i++;
+      continue;
+    }
+    let j = i, aC = 0, bC = 0;
+    const body = [];
+    while(j < n && keep[j]){
+      const e = ent[j];
+      if(e.t === ' '){
+        aC++; bC++;
+        body.push(' ' + A.lines[e.a]);
+        if(A.noEol && e.a === A.lines.length-1) body.push(PATCH_NO_EOL);
+      }else if(e.t === '-'){
+        aC++;
+        body.push('-' + A.lines[e.a]);
+        if(A.noEol && e.a === A.lines.length-1) body.push(PATCH_NO_EOL);
+      }else{
+        bC++;
+        body.push('+' + B.lines[e.b]);
+        if(B.noEol && e.b === B.lines.length-1) body.push(PATCH_NO_EOL);
+      }
+      j++;
+    }
+    const aStart = aC === 0 ? aBefore : aBefore + 1;
+    const bStart = bC === 0 ? bBefore : bBefore + 1;
+    out.push('@@ -' + rng(aStart, aC) + ' +' + rng(bStart, bC) + ' @@');
+    for(const l of body) out.push(l);
+    aBefore += aC; bBefore += bC;
+    i = j;
+  }
+  if(!out.length) return null;
+  // The patch is applied to the "from" file, so both header lines carry its name
+  return ['--- a/' + fromName, '+++ b/' + fromName].concat(out).join(eol) + eol;
+}
+
+function patchFileName(col){
+  const c = state.cols[col];
+  return ((c.fullPath || '').split(/[\\/]/).pop()) || (col + '.txt');
+}
+
+/* The last handle chosen in the patch Save dialog: the next dialog opens in its folder.
+   Kept in memory and in IndexedDB (handles are structured-cloneable), so it also survives a page reload. */
+let patchLastHandle = null;
+function patchDb(){
+  return new Promise((resolve, reject)=>{
+    const req = indexedDB.open('diffmerge-patch', 1);
+    req.onupgradeneeded = ()=>req.result.createObjectStore('kv');
+    req.onsuccess = ()=>resolve(req.result);
+    req.onerror = ()=>reject(req.error);
+  });
+}
+async function patchLoadHandle(){
+  if(patchLastHandle) return patchLastHandle;
+  try{
+    const db = await patchDb();
+    const h = await new Promise((resolve, reject)=>{
+      const r = db.transaction('kv').objectStore('kv').get('lastHandle');
+      r.onsuccess = ()=>resolve(r.result || null);
+      r.onerror = ()=>reject(r.error);
+    });
+    db.close();
+    if(h) patchLastHandle = h;
+  }catch(_){ /* IndexedDB unavailable: in-memory only */ }
+  return patchLastHandle;
+}
+async function patchStoreHandle(h){
+  patchLastHandle = h;
+  try{
+    const db = await patchDb();
+    await new Promise((resolve, reject)=>{
+      const tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(h, 'lastHandle');
+      tx.oncomplete = ()=>resolve();
+      tx.onerror = ()=>reject(tx.error);
+    });
+    db.close();
+  }catch(_){ /* not persisted; in-memory copy still works */ }
+}
+
+async function savePatchText(text, suggestedName){
+  if(canPickSave()){
+    const opts = {
+      suggestedName,
+      id: 'diffmerge-patch',
+      types: [{ description: 'Patch file', accept: { 'text/x-patch': ['.patch', '.diff'] } }],
+    };
+    const hint = await patchLoadHandle();
+    if(hint) opts.startIn = hint;
+    let handle = null;
+    for(let attempt = 0; attempt < 2 && !handle; attempt++){
+      try{
+        handle = await window.showSaveFilePicker(opts);
+      }catch(err){
+        if(err && err.name === 'AbortError'){ setStatus('Create patch cancelled - nothing saved'); return; }
+        if(err && err.name === 'TypeError' && opts.startIn){ delete opts.startIn; continue; } // unusable startIn hint
+        break; // picker unavailable: fall through to a plain download
+      }
+    }
+    if(handle){
+      patchStoreHandle(handle); // remember this location for next time
+      try{
+        await writeTextToHandle(handle, text);
+        setStatus(`Patch saved: ${handle.name}`);
+        return;
+      }catch(_){ /* write failed: fall through to a plain download */ }
+    }
+  }
+  const blob = new Blob([text], { type:'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = suggestedName;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url), 4000);
+  setStatus(`Patch download started (${suggestedName})`);
+}
+
+async function createPatchFile(opt){
+  flushPendingEdits();
+  const f = state.cols[opt.from], t = state.cols[opt.to];
+  const fromName = patchFileName(opt.from), toName = patchFileName(opt.to);
+  // The patch is meant to be applied to the "from" file, so it uses that file's line endings
+  const patch = buildUnifiedPatch(f.text, t.text, fromName, toName, f.eol || '\n');
+  if(patch === null){
+    setStatus(`Patch not created (${opt.label}): the two files are identical`);
+    return;
+  }
+  const stem = n => n.replace(/\.[^.]*$/, '') || n;
+  const suggested = (stem(fromName) + '_to_' + stem(toName)).replace(/[\\/:*?"<>|]/g, '_') + '.patch';
+  await savePatchText(patch, suggested);
+}
+
+/* Dropdown menu on the toolbar button */
+let patchMenuEl = null;
+let patchMenuCleanup = null;
+function closePatchMenu(){
+  if(patchMenuCleanup){ patchMenuCleanup(); patchMenuCleanup = null; }
+  if(patchMenuEl){ patchMenuEl.remove(); patchMenuEl = null; }
+  const b = document.getElementById('btn-patch');
+  if(b) b.setAttribute('aria-expanded', 'false');
+}
+function openPatchMenu(){
+  closePatchMenu();
+  const btn = document.getElementById('btn-patch');
+  const menu = document.createElement('div');
+  menu.className = 'patch-menu';
+  menu.setAttribute('role', 'menu');
+  const head = document.createElement('div');
+  head.className = 'pm-head';
+  head.textContent = 'Create .patch (Unified Diff)';
+  menu.appendChild(head);
+  const items = [];
+  patchOptions().forEach(opt=>{
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('role', 'menuitem');
+    b.textContent = opt.label;
+    b.addEventListener('click', ()=>{ closePatchMenu(); createPatchFile(opt); });
+    menu.appendChild(b);
+    items.push(b);
+  });
+  document.body.appendChild(menu);
+  const r = btn.getBoundingClientRect();
+  const mw = menu.offsetWidth;
+  menu.style.top = (r.bottom + 4) + 'px';
+  menu.style.left = Math.max(4, Math.min(r.left, window.innerWidth - mw - 4)) + 'px';
+  btn.setAttribute('aria-expanded', 'true');
+  patchMenuEl = menu;
+
+  const onDown = e=>{ if(!menu.contains(e.target) && !btn.contains(e.target)) closePatchMenu(); };
+  const onKey = e=>{
+    if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); closePatchMenu(); btn.focus(); return; }
+    if(e.key === 'ArrowDown' || e.key === 'ArrowUp'){
+      e.preventDefault();
+      const idx = items.indexOf(document.activeElement);
+      const next = e.key === 'ArrowDown' ? (idx + 1) % items.length : (idx <= 0 ? items.length - 1 : idx - 1);
+      items[next].focus();
+    }
+  };
+  const onClose = ()=>closePatchMenu();
+  document.addEventListener('mousedown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('resize', onClose);
+  window.addEventListener('blur', onClose);
+  patchMenuCleanup = ()=>{
+    document.removeEventListener('mousedown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', onClose);
+    window.removeEventListener('blur', onClose);
+  };
+  items[0].focus();
+}
+document.getElementById('btn-patch').addEventListener('click', ()=>{
+  if(patchMenuEl) closePatchMenu(); else openPatchMenu();
 });
 
 /* Path bar buttons */
