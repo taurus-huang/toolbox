@@ -148,24 +148,19 @@
       gap: 10px;
     }
 
-    .brand-icon {
-      width: 28px;
-      height: 28px;
-      background: linear-gradient(135deg, #58a6ff, #3fb950);
-      border-radius: 6px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: #0d1117;
-      font-weight: 800;
-      font-family: var(--font-mono);
-      font-size: 13px;
-    }
-
     .brand h1 {
       font-size: 16px;
       font-weight: 600;
       letter-spacing: -0.01em;
+    }
+
+    .brand .file-info {
+      max-width: 46vw;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-family: var(--font-mono);
+      color: var(--text-primary);
     }
 
     .brand span {
@@ -459,34 +454,49 @@
     }
 
     .empty-state {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
       display: flex;
-      flex-direction: column;
       align-items: center;
       justify-content: center;
-      height: 100%;
+      padding: 24px;
+      pointer-events: none;
+    }
+
+    .empty-popup {
+      pointer-events: auto;
+      max-width: 440px;
+      padding: 28px 36px;
       text-align: center;
-      padding: 32px;
-      border: 2px dashed var(--border-color);
-      border-radius: 10px;
-      background-color: var(--bg-panel);
       color: var(--text-secondary);
-      transition: border-color 0.2s ease, background-color 0.2s ease;
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
     }
 
-    .empty-state:hover {
-      border-color: var(--accent-blue);
-    }
-
-    .empty-state h2 {
+    .empty-popup h2 {
       color: var(--text-primary);
       font-size: 16px;
       margin-bottom: 8px;
     }
 
-    .empty-state p {
+    .empty-popup p {
       font-size: 13px;
-      max-width: 380px;
       margin-bottom: 18px;
+    }
+
+    .empty-popup .popup-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      justify-content: center;
+    }
+
+    /* Before a file is loaded, the split bar sits exactly in the middle */
+    body.no-file .panel-left {
+      width: calc(50% - 2.5px);
     }
 
     /* ==========================================================================
@@ -848,13 +858,25 @@
     }
   </style>
 </head>
-<body>
+<body class="no-file">
 
   <!-- Full-Screen Drag & Drop Overlay -->
   <div id="dropOverlay" class="dropzone-overlay">
     <div class="dropzone-box">
       <h2 style="font-size: 20px; margin-bottom: 8px; color: var(--accent-blue);">Drop WAV File to Inspect</h2>
       <p style="color: var(--text-secondary);">Release your mouse button to parse RIFF/WAVE headers and binary layout</p>
+    </div>
+  </div>
+
+  <!-- Empty-state message (centered on screen until a file is loaded) -->
+  <div class="empty-state" id="emptyState">
+    <div class="empty-popup" role="dialog" aria-labelledby="emptyTitle">
+      <h2 id="emptyTitle">No WAV File Loaded</h2>
+      <p>Drag and drop any .wav file anywhere on this window, or choose one of the options below.</p>
+      <div class="popup-actions">
+        <button id="emptyOpenBtn" class="btn" type="button">Open WAV File</button>
+        <button id="emptySampleBtn" class="btn" type="button">Use Sample File</button>
+      </div>
     </div>
   </div>
 
@@ -865,16 +887,16 @@
     <!-- Top Header & Controls -->
     <header class="top-bar">
       <div class="brand">
-        <div class="brand-icon">WAV</div>
         <h1>WAV Parser</h1>
+        <span class="file-info" id="fileInfo" style="display: none;"></span>
       </div>
       <div class="actions">
         <input type="file" id="fileInput" accept=".wav,audio/wav,audio/wave,audio/x-wav" style="display: none;">
-        <button id="selectFileBtn" class="btn btn-primary" type="button">
-          Select WAV File
-        </button>
-        <button id="generateSampleBtn" class="btn" type="button">
-          Generate Sample WAV
+        <button id="selectFileBtn" class="btn btn-icon" type="button" title="Open WAV file" aria-label="Open WAV file">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 19h13.2a2 2 0 0 0 1.9-1.4l1.6-5.2a1 1 0 0 0-.95-1.3H8.3a2 2 0 0 0-1.9 1.4L5 19z"></path>
+            <path d="M5 19a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.7.9l.8 1.2a2 2 0 0 0 1.7.9H18a2 2 0 0 1 2 2v1"></path>
+          </svg>
         </button>
         <button id="themeToggleBtn" class="btn btn-icon" type="button" title="Switch to Light Mode" aria-label="Toggle color theme">
           <svg id="themeIconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -897,14 +919,6 @@
 
     <!-- Summary Metadata Strip -->
     <section class="summary-bar" id="summaryBar">
-      <div class="summary-card">
-        <span class="summary-label">File Name</span>
-        <span class="summary-value" id="sumFileName">-</span>
-      </div>
-      <div class="summary-card">
-        <span class="summary-label">File Size</span>
-        <span class="summary-value" id="sumFileSize">-</span>
-      </div>
       <div class="summary-card">
         <span class="summary-label">Audio Format</span>
         <span class="summary-value" id="sumFormat">-</span>
@@ -967,14 +981,6 @@
           </div>
         </div>
         <div class="panel-body" id="treePanelBody">
-          <div class="empty-state" id="emptyState">
-            <h2>No WAV File Loaded</h2>
-            <p>Drag and drop any .wav file anywhere on this window, select a file from your device, or generate a valid synthetic PCM WAV buffer to test immediately.</p>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap; justify-content: center;">
-              <button class="btn btn-primary" type="button" onclick="document.getElementById('fileInput').click()">Choose .wav File</button>
-              <button class="btn" type="button" onclick="AppController.loadSyntheticSample()">Generate Sample WAV</button>
-            </div>
-          </div>
           <div id="treeContainer" style="display: none;"></div>
         </div>
       </section>
@@ -2139,7 +2145,8 @@
         this.dom = {
           fileInput: document.getElementById("fileInput"),
           selectFileBtn: document.getElementById("selectFileBtn"),
-          generateSampleBtn: document.getElementById("generateSampleBtn"),
+          emptyOpenBtn: document.getElementById("emptyOpenBtn"),
+          emptySampleBtn: document.getElementById("emptySampleBtn"),
           themeToggleBtn: document.getElementById("themeToggleBtn"),
           themeIconSun: document.getElementById("themeIconSun"),
           themeIconMoon: document.getElementById("themeIconMoon"),
@@ -2159,8 +2166,7 @@
           hexWarningLabel: document.getElementById("hexWarningLabel"),
           hexPanelBody: document.getElementById("hexPanelBody"),
           hexContainer: document.getElementById("hexContainer"),
-          sumFileName: document.getElementById("sumFileName"),
-          sumFileSize: document.getElementById("sumFileSize"),
+          fileInfo: document.getElementById("fileInfo"),
           sumFormat: document.getElementById("sumFormat"),
           sumChannels: document.getElementById("sumChannels"),
           sumSampleRate: document.getElementById("sumSampleRate"),
@@ -2181,7 +2187,8 @@
           }
         });
 
-        this.dom.generateSampleBtn.addEventListener("click", () => this.loadSyntheticSample());
+        this.dom.emptyOpenBtn.addEventListener("click", () => this.dom.fileInput.click());
+        this.dom.emptySampleBtn.addEventListener("click", () => this.loadSyntheticSample());
         this.dom.themeToggleBtn.addEventListener("click", () => this.toggleTheme());
 
         // Global Drag & Drop Support
@@ -2361,6 +2368,7 @@
         this.renderHexView();
 
         this.dom.emptyState.style.display = "none";
+        document.body.classList.remove("no-file");
         this.dom.treeContainer.style.display = "block";
         this.dom.hexToolbar.style.display = "flex";
         this.dom.expandAllBtn.disabled = false;
@@ -2400,9 +2408,10 @@
       },
 
       updateSummaryBar(summary) {
-        this.dom.sumFileName.textContent = summary.fileName;
-        this.dom.sumFileName.title = summary.fileName;
-        this.dom.sumFileSize.textContent = `${FormatUtils.formatBytes(summary.fileSize)} (${summary.fileSize.toLocaleString()} B)`;
+        const sizeText = `${FormatUtils.formatBytes(summary.fileSize)} (${summary.fileSize.toLocaleString()} B)`;
+        this.dom.fileInfo.textContent = `${summary.fileName} · ${sizeText}`;
+        this.dom.fileInfo.title = `${summary.fileName} · ${sizeText}`;
+        this.dom.fileInfo.style.display = "";
         this.dom.sumFormat.textContent = summary.audioFormatName;
         this.dom.sumFormat.title = summary.audioFormatName;
         this.dom.sumChannels.textContent = summary.numChannels || "-";
